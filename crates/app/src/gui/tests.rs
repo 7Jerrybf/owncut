@@ -282,6 +282,33 @@ fn header_trash_button_deletes_the_track() {
 }
 
 #[test]
+fn right_click_opens_the_track_menu_on_header_and_empty_lane() {
+    let (ctx, mut app, _, y) = setup();
+    let secondary = |pos: Pos2, pressed: bool| Event::PointerButton {
+        pos,
+        button: PointerButton::Secondary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    // 名稱、標頭空白處、時間軸空白處。
+    for x in [40.0, timeline::HEADER_W - 40.0, x_at(10.0)] {
+        let pos = pos2(x, y);
+        let before = app.playhead;
+        frame(&ctx, &mut app, vec![Event::PointerMoved(pos)]);
+        frame(&ctx, &mut app, vec![secondary(pos, true)]);
+        frame(&ctx, &mut app, vec![secondary(pos, false)]);
+        frame(&ctx, &mut app, vec![]);
+        assert!(egui::Popup::is_any_open(&ctx), "x = {x}");
+        assert_eq!(app.playhead, before, "右鍵不應移動播放點");
+        let escape =
+            Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        frame(&ctx, &mut app, vec![escape]);
+        frame(&ctx, &mut app, vec![]);
+        assert!(!egui::Popup::is_any_open(&ctx), "x = {x}");
+    }
+}
+
+#[test]
 fn dragging_an_effect_from_the_panel_applies_it() {
     let ctx = egui::Context::default();
     egui_extras::install_image_loaders(&ctx);

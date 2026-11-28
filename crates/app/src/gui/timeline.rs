@@ -568,8 +568,78 @@ fn transition_markers(
     }
 }
 
+/// 軌道右鍵選單中，需要在畫完所有軌道後才能執行的操作。
+#[derive(Clone, Copy)]
+enum TrackAction {
+    SelectAll,
+    InsertAbove,
+    InsertBelow,
+    Duplicate,
+    MoveUp,
+    MoveDown,
+    Remove,
+}
+
+/// 軌道右鍵選單。改名與開關直接修改軌道，其餘操作交給呼叫端。
+fn track_menu(response: &egui::Response, track: &mut Track, index: usize, count: usize) -> Option<TrackAction> {
+    let mut action = None;
+    let kind = match track.kind {
+        TrackKind::Video => "影片軌",
+        TrackKind::Audio => "音訊軌",
+    };
+    // 點選單內的文字框或開關時不關閉。
+    egui::Popup::context_menu(response).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        ui.set_min_width(180.0);
+        ui.text_edit_singleline(&mut track.name);
+        ui.separator();
+        ui.checkbox(&mut track.muted, "靜音");
+        if track.kind == TrackKind::Video {
+            ui.checkbox(&mut track.hidden, "隱藏畫面");
+        }
+        ui.checkbox(&mut track.locked, "鎖定");
+        ui.separator();
+        let mut item = |ui: &mut egui::Ui, enabled: bool, button: egui::Button, chosen: TrackAction| {
+            if ui.add_enabled(enabled, button).clicked() {
+                action = Some(chosen);
+                ui.close();
+            }
+        };
+        item(ui, !track.clips.is_empty(), egui::Button::new("選取軌道上所有片段"), TrackAction::SelectAll);
+        ui.separator();
+        item(ui, true, egui::Button::new(format!("在上方新增{kind}")), TrackAction::InsertAbove);
+        item(ui, true, egui::Button::new(format!("在下方新增{kind}")), TrackAction::InsertBelow);
+        item(ui, true, icons::labeled(Icon::Copy, "複製軌道"), TrackAction::Duplicate);
+        item(ui, index + 1 < count, egui::Button::new("上移"), TrackAction::MoveUp);
+        item(ui, index > 0, egui::Button::new("下移"), TrackAction::MoveDown);
+        ui.separator();
+        item(ui, !track.locked, icons::labeled(Icon::Trash, "刪除軌道"), TrackAction::Remove);
+    });
+    action
+}
+
+fn apply_track_action(app: &mut App, index: usize, action: TrackAction) {
+    match action {
+        TrackAction::SelectAll => {
+            app.selected.replace(app.project.tracks[index].clips.iter().map(|c| c.id).collect());
+        }
+        // 畫面上方 = 索引較大。
+        TrackAction::InsertAbove | TrackAction::InsertBelow => {
+            let kind = app.project.tracks[index].kind;
+            let name = app.project.next_track_name(kind);
+            let at = if matches!(action, TrackAction::InsertAbove) { index + 1 } else { index };
+            app.project.insert_track(at, kind, name);
+        }
+        TrackAction::Duplicate => {
+            app.project.duplicate_track(index);
+        }
+        TrackAction::MoveUp => app.project.tracks.swap(index, index + 1),
+        TrackAction::MoveDown => app.project.tracks.swap(index, index - 1),
+        TrackAction::Remove => app.remove_track(index),
+    }
+}
+
 /// 完全落在指定範圍內的軌道標頭小按鈕。
-fn header_button(ui: &mut egui::Ui, rect: Rect, id: egui::Id, icon: Icon, color: Color32, on: bool, enabled: bool, tip: &str) -> bool {
+fn header_button(ui: &mut egui::Ui, rect: Rect, id: egui::Id, icon: Icon, color: Color32, on: bool, enabled: bool, tip: &str) -> egui::Response {
     let response = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
     let visuals = &ui.visuals().widgets;
     let fill = if enabled && response.hovered() {
@@ -582,7 +652,7 @@ fn header_button(ui: &mut egui::Ui, rect: Rect, id: egui::Id, icon: Icon, color:
     ui.painter().rect_filled(rect, 5.0, fill);
     let color = if enabled { color } else { theme::BORDER };
     icons::image(icon, 16.0).tint(color).paint_at(ui, Rect::from_center_size(rect.center(), vec2(16.0, 16.0)));
-    response.on_hover_text(tip).clicked()
+    response.on_hover_text(tip)
 }
 
 fn tracks(
@@ -595,8 +665,7 @@ fn tracks(
     let count = app.project.tracks.len();
     ui.spacing_mut().item_spacing.y = ROW_GAP;
     let mut rows: Vec<(usize, Rect)> = Vec::with_capacity(count);
-    let mut remove_track = None;
-    let mut swap = None;
+    let mut track_action = None;
     let mut clicked = None;
     let mut started: Option<(u64, DragMode, f64)> = None;
     let mut dropped = None;
@@ -611,7 +680,10 @@ fn tracks(
     for index in (0..count).rev() {
         let is_video = app.project.tracks[index].kind == TrackKind::Video;
         let height = if is_video { VIDEO_ROW_H } else { AUDIO_ROW_H };
-        let (row, row_response) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+        // 以軌道 id 識別，排序後右鍵選單仍對應同一軌。
+        let row_id = ui.scope_id().with(("track-row", app.project.tracks[index].id));
+        let row_response = ui.interact(row, row_id, Sense::click());
         rows.push((index, row));
         let header = Rect::from_min_size(row.min, vec2(HEADER_W - 6.0, height));
         let lane = Rect::from_min_max(pos2(origin_x, row.top()), row.max);
@@ -646,22 +718,7 @@ fn tracks(
         head.set_clip_rect(name_rect.intersect(ui.clip_rect()));
         let name = head
             .add(egui::Label::new(egui::RichText::new(&track.name).strong()).truncate().sense(Sense::click()))
-            .on_hover_text("按右鍵可改名或排序軌道");
-        name.context_menu(|ui| {
-            ui.text_edit_singleline(&mut track.name);
-            if ui.button("上移").clicked() && index + 1 < count {
-                swap = Some((index, index + 1));
-                ui.close();
-            }
-            if ui.button("下移").clicked() && index > 0 {
-                swap = Some((index, index - 1));
-                ui.close();
-            }
-            if ui.add_enabled(!track.locked, icons::labeled(Icon::Trash, "刪除軌道")).clicked() {
-                remove_track = Some(index);
-                ui.close();
-            }
-        });
+            .on_hover_text("按右鍵開啟軌道選項");
         let tip = match (track.locked, track.clips.len()) {
             (true, _) => "軌道已鎖定，解鎖後才能刪除".to_string(),
             (false, 0) => "刪除軌道".to_string(),
@@ -669,9 +726,12 @@ fn tracks(
         };
         let hover = ui.rect_contains_pointer(delete);
         let color = if hover { theme::DANGER } else { theme::MUTED };
-        if header_button(ui, delete, track_id.with("delete"), Icon::Trash, color, false, !track.locked, &tip) {
-            remove_track = Some(index);
+        let delete = header_button(ui, delete, track_id.with("delete"), Icon::Trash, color, false, !track.locked, &tip);
+        if delete.clicked() {
+            track_action = Some((index, TrackAction::Remove));
         }
+        // 空白處與標頭上的元件按右鍵都開啟軌道選單。
+        let mut menu_targets = vec![row_response, name, delete];
 
         let mut x = header.left() + 6.0;
         let mut toggle = |ui: &mut egui::Ui, key: &str, on: &mut bool, icon_on: Icon, icon_off: Icon, tip: &str| {
@@ -679,15 +739,22 @@ fn tracks(
             x += 32.0;
             let icon = if *on { icon_on } else { icon_off };
             let color = if *on { theme::WARNING } else { theme::MUTED };
-            if header_button(ui, rect, track_id.with(key), icon, color, *on, true, tip) {
+            let response = header_button(ui, rect, track_id.with(key), icon, color, *on, true, tip);
+            if response.clicked() {
                 *on = !*on;
             }
+            menu_targets.push(response);
         };
         toggle(ui, "mute", &mut track.muted, Icon::VolumeOff, Icon::Volume, "靜音");
         if is_video {
             toggle(ui, "hide", &mut track.hidden, Icon::EyeOff, Icon::Eye, "隱藏畫面");
         }
         toggle(ui, "lock", &mut track.locked, Icon::Lock, Icon::Unlock, "鎖定");
+        for response in &menu_targets {
+            if let Some(action) = track_menu(response, track, index, count) {
+                track_action = Some((index, action));
+            }
+        }
 
         let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
         for clip in &app.project.tracks[index].clips {
@@ -879,17 +946,47 @@ fn tracks(
     if let Some((transition, id)) = dropped_transition {
         app.apply_transition(transition, Some(id));
     }
-    if let Some((a, b)) = swap {
-        app.project.tracks.swap(a, b);
-    }
-    if let Some(i) = remove_track {
-        app.remove_track(i);
+    if let Some((index, action)) = track_action {
+        apply_track_action(app, index, action);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn track_actions_edit_the_right_track() {
+        let mut app = App::new(egui::Context::default());
+        let content = Content::Solid { color: [255, 0, 0, 255] };
+        let id = app.project.add_clip(Clip::new("c", content, 0.0, 4.0));
+        let index = app.project.find(id).unwrap().0;
+        let track = app.project.tracks[index].id;
+        let count = app.project.tracks.len();
+        let position = |app: &App| app.project.tracks.iter().position(|t| t.id == track).unwrap();
+
+        apply_track_action(&mut app, index, TrackAction::SelectAll);
+        assert_eq!(app.selected.items(), [id]);
+        apply_track_action(&mut app, index, TrackAction::InsertBelow);
+        assert_eq!(position(&app), index + 1);
+        apply_track_action(&mut app, index + 1, TrackAction::InsertAbove);
+        assert_eq!(position(&app), index + 1);
+        assert!(app.project.tracks[index + 2].clips.is_empty());
+
+        app.project.tracks[index + 1].locked = true;
+        apply_track_action(&mut app, index + 1, TrackAction::Duplicate);
+        let copy = &app.project.tracks[index + 2];
+        assert!(!copy.locked && copy.id != track);
+        assert_eq!(copy.clips.len(), 1);
+        assert_ne!(copy.clips[0].id, id);
+        // 鎖定的軌道不能刪除。
+        apply_track_action(&mut app, index + 1, TrackAction::Remove);
+        assert_eq!(app.project.tracks.len(), count + 3);
+        apply_track_action(&mut app, index + 1, TrackAction::MoveDown);
+        assert_eq!(position(&app), index);
+        apply_track_action(&mut app, index, TrackAction::MoveUp);
+        assert_eq!(position(&app), index + 1);
+    }
 
     #[test]
     fn thumbnail_steps_are_stable_powers_of_two() {

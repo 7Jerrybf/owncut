@@ -334,15 +334,44 @@ impl Project {
     }
 
     pub fn add_track(&mut self, kind: TrackKind, name: impl Into<String>) -> usize {
-        let id = self.new_id();
-        let track = Track { id, name: name.into(), kind, muted: false, hidden: false, locked: false, clips: Vec::new() };
         // 音訊軌放在底部（索引前段），影像軌往上疊。
         let index = match kind {
             TrackKind::Audio => 0,
             TrackKind::Video => self.tracks.len(),
         };
+        self.insert_track(index, kind, name)
+    }
+
+    /// 在指定索引插入空軌道，超出範圍時放到最上層。回傳實際索引。
+    pub fn insert_track(&mut self, index: usize, kind: TrackKind, name: impl Into<String>) -> usize {
+        let id = self.new_id();
+        let track = Track { id, name: name.into(), kind, muted: false, hidden: false, locked: false, clips: Vec::new() };
+        let index = index.min(self.tracks.len());
         self.tracks.insert(index, track);
         index
+    }
+
+    /// 連同片段複製軌道，放在原軌道上一層。副本不鎖定。
+    pub fn duplicate_track(&mut self, index: usize) -> Option<usize> {
+        let mut copy = self.tracks.get(index)?.clone();
+        copy.id = self.new_id();
+        copy.name = format!("{} 複本", copy.name);
+        copy.locked = false;
+        for clip in &mut copy.clips {
+            clip.id = self.new_id();
+        }
+        self.tracks.insert(index + 1, copy);
+        Some(index + 1)
+    }
+
+    /// 新軌道的預設名稱，依同類軌道數量編號。
+    pub fn next_track_name(&self, kind: TrackKind) -> String {
+        let n = self.tracks.iter().filter(|t| t.kind == kind).count() + 1;
+        let label = match kind {
+            TrackKind::Video => "疊加",
+            TrackKind::Audio => "音訊",
+        };
+        format!("{label} {n}")
     }
 
     pub fn remove_track(&mut self, index: usize) {
@@ -377,12 +406,8 @@ impl Project {
             .iter()
             .position(|t| t.kind == kind && !t.locked && t.is_free(start, duration, None));
         found.unwrap_or_else(|| {
-            let n = self.tracks.iter().filter(|t| t.kind == kind).count() + 1;
-            let label = match kind {
-                TrackKind::Video => "疊加",
-                TrackKind::Audio => "音訊",
-            };
-            self.add_track(kind, format!("{label} {n}"))
+            let name = self.next_track_name(kind);
+            self.add_track(kind, name)
         })
     }
 
