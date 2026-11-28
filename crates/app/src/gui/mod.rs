@@ -50,6 +50,8 @@ pub struct App {
     redo: Vec<Project>,
     path: Option<PathBuf>,
     selected: Selection<u64>,
+    /// 剪貼簿中的片段與原軌道 id。
+    clipboard: Vec<(u64, Clip)>,
     playhead: f64,
     /// 試播片段時，到這個時間就停下。
     stop_at: Option<f64>,
@@ -120,6 +122,7 @@ impl App {
             redo: Vec::new(),
             path: None,
             selected: Default::default(),
+            clipboard: Vec::new(),
             playhead: 0.0,
             stop_at: None,
             player: None,
@@ -189,19 +192,71 @@ impl App {
 
     /// 在播放點分割所有選取的片段，之後選取後半段。
     fn split_selected(&mut self) {
-        let mut right = Vec::new();
-        let mut failure = None;
-        for id in self.editable_selection() {
-            match self.project.split_clip(id, self.playhead) {
-                Ok(new) => right.push(new),
-                Err(e) => failure = Some(e.to_string()),
+        self.split_selected_at(self.playhead);
+    }
+
+    fn split_selected_at(&mut self, at: f64) {
+        let ids = self.editable_selection();
+        match self.project.split_clips(&ids, at) {
+            Ok(right) if !right.is_empty() => self.selected.replace(right),
+            Ok(_) => {}
+            Err(e) => self.error(e.to_string()),
+        }
+    }
+
+    /// 選取片段與它連動的影像／聲音。
+    fn select_clip(&mut self, id: u64) {
+        self.selected.replace(self.project.linked(id));
+    }
+
+    /// 選取多個片段，連動的片段一起選。
+    fn select_clips(&mut self, ids: Vec<u64>) {
+        self.selected.replace(ids);
+        self.include_linked();
+    }
+
+    fn include_linked(&mut self) {
+        let linked = self.selected.items().iter().flat_map(|&id| self.project.linked(id)).collect::<Vec<_>>();
+        // `include` 會略過已選取的；重複的連動片段先去掉。
+        let mut unique = Vec::new();
+        for id in linked {
+            if !unique.contains(&id) {
+                unique.push(id);
             }
         }
-        if !right.is_empty() {
-            self.selected.replace(right);
-        } else if let Some(e) = failure {
-            self.error(e);
+        self.selected.include(unique);
+    }
+
+    /// Ctrl 點擊。只選一個片段時可單獨調整它；選到多組時，各組的影像與聲音一起選。
+    fn toggle_clip(&mut self, id: u64) {
+        let group = self.project.linked(id);
+        let current = self.selected.items().to_vec();
+        let inside = current.iter().all(|i| group.contains(i));
+        if current == [id] {
+            self.selected.clear();
+        } else if current.is_empty() || (inside && current.len() == group.len()) {
+            self.selected.set(id);
+        } else if inside {
+            self.selected.replace(group);
+        } else if self.selected.contains(&id) {
+            self.selected.retain(|i| !group.contains(i));
+            self.include_linked();
+        } else {
+            // 剛點的這組放在最後，成為主要項目。
+            let mut ids: Vec<u64> = current.into_iter().filter(|i| !group.contains(i)).collect();
+            ids.extend(group);
+            self.select_clips(ids);
         }
+    }
+
+    /// 剛好選取一組連動的影像與聲音時，回傳 (影像, 聲音)。
+    fn selected_pair(&self) -> Option<(u64, u64)> {
+        let &[a, b] = self.selected.items() else { return None };
+        let (x, y) = (self.project.clip(a)?, self.project.clip(b)?);
+        if x.link.is_none() || x.link != y.link || x.content.is_visual() == y.content.is_visual() {
+            return None;
+        }
+        Some(if x.content.is_visual() { (a, b) } else { (b, a) })
     }
 
     fn editable(&self, id: u64) -> bool {
@@ -225,32 +280,66 @@ impl App {
         self.selected.retain(|&id| project.clip(id).is_some());
     }
 
-    /// 複製選取的片段，整組接在原本範圍之後並保持相對位置。
+    /// 把指定片段放進剪貼簿。
+    fn copy_clips(&mut self, ctx: &egui::Context, ids: &[u64]) {
+        let mut clips: Vec<(u64, Clip)> = ids
+            .iter()
+            .filter_map(|&id| self.project.find(id))
+            .map(|(t, c)| (self.project.tracks[t].id, self.project.tracks[t].clips[c].clone()))
+            .collect();
+        if clips.is_empty() {
+            return;
+        }
+        clips.sort_by(|a, b| a.1.start.total_cmp(&b.1.start));
+        // 系統剪貼簿是空的時候 Ctrl+V 不會送出貼上事件，所以放一段說明文字。
+        ctx.copy_text(format!("OwnCut 片段 ×{}", clips.len()));
+        self.status(format!("已複製 {} 個片段，按 Ctrl+V 貼到播放點", clips.len()));
+        self.clipboard = clips;
+    }
+
+    fn copy_selected(&mut self, ctx: &egui::Context) {
+        let ids = self.selected.items().to_vec();
+        self.copy_clips(ctx, &ids);
+    }
+
+    /// 剪下只處理未鎖定軌道上的片段。
+    fn cut_selected(&mut self, ctx: &egui::Context) {
+        let ids = self.editable_selection();
+        self.copy_clips(ctx, &ids);
+        self.delete_selected(false);
+    }
+
+    /// 貼到播放點並選取貼上的片段。
+    fn paste(&mut self) {
+        if self.clipboard.is_empty() {
+            return self.error("剪貼簿裡沒有片段，請先用 Ctrl+C 複製");
+        }
+        let pasted = self.project.paste_clips(&self.clipboard, self.playhead);
+        self.selected.replace(pasted);
+    }
+
+    /// 再製選取的片段，整組接在原本範圍之後並保持相對位置。
     fn duplicate_selected(&mut self) {
-        let clips: Vec<Clip> = self.selected.items().iter().filter_map(|&id| self.project.clip(id)).cloned().collect();
+        let ids = self.selected.items().to_vec();
+        let clips: Vec<&Clip> = ids.iter().filter_map(|&id| self.project.clip(id)).collect();
         if clips.is_empty() {
             return;
         }
         let first = clips.iter().map(|c| c.start).fold(f64::MAX, f64::min);
-        let last = clips.iter().map(Clip::end).fold(0.0, f64::max);
-        let copies = clips
-            .into_iter()
-            .map(|mut c| {
-                c.start += last - first;
-                self.project.add_clip(c)
-            })
-            .collect();
+        let last = clips.iter().map(|c| c.end()).fold(0.0, f64::max);
+        let copies = self.project.duplicate_clips(&ids, last - first);
         self.selected.replace(copies);
     }
 
     /// 套用特效到片段。目標在多選之中時，整組一起套用；已有同一特效則更新參數。
     fn apply_effect(&mut self, effect: Effect, target: Option<u64>) {
         if let Some(id) = target.filter(|id| !self.selected.contains(id)) {
-            self.selected.set(id);
+            self.select_clip(id);
         }
         let (mut applied, mut updated, mut present, mut skipped) = (0, 0, 0, 0);
         for id in self.selected.items().to_vec() {
             let editable = self.editable(id);
+            let follows = self.has_selected_picture(id);
             match self.project.clip_mut(id) {
                 Some(c) if editable && c.content.is_visual() => {
                     match c.effects.iter_mut().find(|e| e.kind == effect.kind) {
@@ -266,6 +355,8 @@ impl App {
                         Some(_) => present += 1,
                     }
                 }
+                // 跟著影像一起選到的聲音不算略過。
+                Some(_) if editable && follows => {}
                 _ => skipped += 1,
             }
         }
@@ -282,10 +373,17 @@ impl App {
         }
     }
 
+    /// 與 `id` 連動的影像片段是否也在選取中。
+    fn has_selected_picture(&self, id: u64) -> bool {
+        self.project.linked(id).into_iter().any(|other| {
+            other != id && self.selected.contains(&other) && self.project.clip(other).is_some_and(|c| c.content.is_visual())
+        })
+    }
+
     /// 在片段開頭加上轉場。目標在多選之中時，整組一起套用。
     fn apply_transition(&mut self, transition: ClipTransition, target: Option<u64>) {
         if let Some(id) = target.filter(|id| !self.selected.contains(id)) {
-            self.selected.set(id);
+            self.select_clip(id);
         }
         let ids = self.selected.items().to_vec();
         self.set_transitions(transition, &ids);
@@ -627,10 +725,27 @@ impl App {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
+        // Ctrl+C／X／V 由系統轉成剪貼簿事件，不會以按鍵送達。
+        let clipboard: Vec<egui::Event> = ctx.input(|i| {
+            let wanted = |e: &&egui::Event| {
+                matches!(e, egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) | egui::Event::PasteImage(_))
+            };
+            i.events.iter().filter(wanted).cloned().collect()
+        });
+        for event in clipboard {
+            match event {
+                egui::Event::Copy => self.copy_selected(ctx),
+                egui::Event::Cut => self.cut_selected(ctx),
+                _ => self.paste(),
+            }
+        }
         if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || pressed(Modifiers::COMMAND, Key::Y) {
             self.redo();
         } else if pressed(Modifiers::COMMAND, Key::Z) {
             self.undo();
+        }
+        if pressed(Modifiers::COMMAND, Key::A) {
+            self.selected.replace(self.project.clips().map(|c| c.id).collect());
         }
         if pressed(Modifiers::COMMAND, Key::D) {
             self.duplicate_selected();

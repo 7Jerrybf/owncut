@@ -54,6 +54,12 @@ impl<T: Clone + PartialEq> Selection<T> {
         self.items = items;
     }
 
+    /// 併入尚未選取的項目，不改變主要項目與範圍起點。
+    pub fn include(&mut self, items: Vec<T>) {
+        let missing: Vec<T> = items.into_iter().filter(|i| !self.contains(i)).collect();
+        self.items.splice(0..0, missing);
+    }
+
     pub fn retain(&mut self, keep: impl Fn(&T) -> bool) {
         self.items.retain(|i| keep(i));
         if self.anchor.as_ref().is_some_and(|a| !keep(a)) {

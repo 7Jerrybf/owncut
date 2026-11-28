@@ -308,6 +308,161 @@ fn right_click_opens_the_track_menu_on_header_and_empty_lane() {
     }
 }
 
+/// 加入一組連動的影像與聲音，回傳 (影像, 聲音)。
+fn add_pair(app: &mut App, start: f64) -> (u64, u64) {
+    let content = Content::Video { path: "v.mp4".into(), width: 64, height: 36, source_duration: 20.0, has_audio: true };
+    let ids = ops::add_separated(&mut app.project, Clip::new("v", content, start, 4.0));
+    (ids[0], ids[1])
+}
+
+#[test]
+fn linked_audio_follows_unless_ctrl_picks_one() {
+    let ctx = egui::Context::default();
+    let mut app = App::new(ctx.clone());
+    app.view.snap = false;
+    let (video, audio) = add_pair(&mut app, 0.0);
+    let (other, other_audio) = add_pair(&mut app, 6.0);
+    app.select_clip(video);
+    assert_eq!(app.selected_pair(), Some((video, audio)));
+    // Ctrl 點連動組中的一段：只留它。
+    app.toggle_clip(video);
+    assert_eq!(app.selected.items(), [video]);
+    app.delete_selected(false);
+    assert!(app.project.clip(video).is_none() && app.project.clip(audio).is_some());
+    // 沒有選取時 Ctrl 點擊也是單獨選取；再加選另一組時各組一起選。
+    app.selected.clear();
+    app.toggle_clip(other);
+    assert_eq!(app.selected.items(), [other]);
+    app.toggle_clip(audio);
+    assert_eq!(app.selected.len(), 3);
+    assert!(app.selected.contains(&other_audio));
+    app.toggle_clip(other);
+    assert_eq!(app.selected.items(), [audio]);
+}
+
+#[test]
+fn split_and_duplicate_keep_pairs() {
+    let mut app = App::new(egui::Context::default());
+    let (video, _) = add_pair(&mut app, 0.0);
+    app.select_clip(video);
+    app.split_selected_at(2.0);
+    assert!(app.selected_pair().is_some());
+    app.duplicate_selected();
+    assert!(app.selected_pair().is_some());
+    assert_eq!(app.project.clips().count(), 6);
+}
+
+fn secondary(ctx: &egui::Context, app: &mut App, pos: Pos2) {
+    let event = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Secondary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    frame(ctx, app, vec![Event::PointerMoved(pos)]);
+    frame(ctx, app, vec![event(true)]);
+    frame(ctx, app, vec![event(false)]);
+    frame(ctx, app, vec![]);
+}
+
+#[test]
+fn right_click_on_a_clip_selects_it_and_opens_a_menu() {
+    let (ctx, mut app, id, y) = setup();
+    let other = add_solid(&mut app, 6.0);
+    app.selected.clear();
+    frame(&ctx, &mut app, vec![]);
+    secondary(&ctx, &mut app, pos2(x_at(1.5), y));
+    assert!(egui::Popup::is_any_open(&ctx));
+    assert_eq!(app.selected.items(), [id]);
+    assert!((app.view.menu_time - 1.5).abs() < 0.05, "{}", app.view.menu_time);
+    assert!(app.view.drag.is_none());
+    // 已多選時保留整組。
+    app.selected.replace(vec![id, other]);
+    secondary(&ctx, &mut app, pos2(x_at(7.0), y));
+    assert_eq!(app.selected.len(), 2);
+}
+
+#[test]
+fn trimming_a_pair_trims_both() {
+    let ctx = egui::Context::default();
+    let mut app = App::new(ctx.clone());
+    app.view.snap = false;
+    let (video, audio) = add_pair(&mut app, 0.0);
+    frame(&ctx, &mut app, vec![]);
+    let y = (30..400)
+        .step_by(4)
+        .map(|y| y as f32)
+        .find(|&y| {
+            app.selected.clear();
+            click(&ctx, &mut app, pos2(x_at(2.0), y));
+            app.selected.primary() == Some(video)
+        })
+        .expect("點擊影像應能選取整組")
+        + 24.0;
+    assert!(app.selected.contains(&audio));
+    drag(&ctx, &mut app, pos2(x_at(4.0) - 3.0, y), pos2(x_at(2.0), y));
+    let length = |app: &App, id| app.project.clip(id).unwrap().duration;
+    assert!((length(&app, video) - 2.0).abs() < 0.1);
+    assert_eq!(length(&app, video), length(&app, audio));
+}
+
+#[test]
+fn showing_multi_and_pair_panels_changes_nothing() {
+    use owncut_core::transition::{ClipTransition, TransitionKind};
+    let ctx = egui::Context::default();
+    egui_extras::install_image_loaders(&ctx);
+    theme::apply(&ctx);
+    let mut app = App::new(ctx.clone());
+    let (a, a_sound) = add_pair(&mut app, 0.0);
+    let (b, b_sound) = add_pair(&mut app, 4.0);
+    // 兩段的設定不同，單純顯示面板不能互相覆蓋。
+    app.project.clip_mut(b).unwrap().transition = Some(ClipTransition::new(TransitionKind::Circle));
+    app.project.clip_mut(a).unwrap().animations.enter_duration = 2.0;
+    app.project.clip_mut(a).unwrap().transform.scale.value = 2.0;
+    app.project.clip_mut(a_sound).unwrap().fade_in = 1.0;
+    let before = app.project.clone();
+    for selected in [vec![a_sound, a], vec![a_sound, a, b_sound, b], vec![b_sound, b, a_sound, a]] {
+        app.selected.replace(selected);
+        for _ in 0..3 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120.0, 2400.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.layout(ui));
+            output.textures_delta.clear();
+        }
+        assert_eq!(app.project, before);
+    }
+}
+
+#[test]
+fn clipboard_shortcuts_copy_cut_and_paste_at_the_playhead() {
+    let ctx = egui::Context::default();
+    let mut app = App::new(ctx.clone());
+    let (video, _) = add_pair(&mut app, 0.0);
+    app.select_clip(video);
+    let send = |app: &mut App, event: Event| {
+        let input = RawInput { events: vec![event], ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| app.shortcuts(ui.ctx()));
+        output.textures_delta.clear();
+    };
+    send(&mut app, Event::Copy);
+    app.playhead = 8.0;
+    send(&mut app, Event::Paste("x".into()));
+    assert_eq!(app.project.clips().count(), 4);
+    let (pasted, _) = app.selected_pair().expect("貼上後選取新的那一組");
+    assert_eq!(app.project.clip(pasted).unwrap().start, 8.0);
+    send(&mut app, Event::Cut);
+    assert_eq!(app.project.clips().count(), 2);
+    app.playhead = 20.0;
+    send(&mut app, Event::Paste("x".into()));
+    assert_eq!(app.project.clips().count(), 4);
+    // 鎖定的片段不能剪下。
+    app.project.tracks.iter_mut().for_each(|t| t.locked = true);
+    send(&mut app, Event::Cut);
+    assert_eq!(app.project.clips().count(), 4);
+}
+
 #[test]
 fn dragging_an_effect_from_the_panel_applies_it() {
     let ctx = egui::Context::default();

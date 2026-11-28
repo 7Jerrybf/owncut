@@ -7,7 +7,7 @@ use super::timeline::clip_icon;
 use super::App;
 use eframe::egui::{self, Color32, DragValue, Slider, vec2};
 use owncut_core::ai::matting::MatteModel;
-use owncut_core::anim::{Animated, Easing, LoopAnim, Transition};
+use owncut_core::anim::{Animated, Animations, Easing, LoopAnim, Transition};
 use owncut_core::effects::EffectKind;
 use owncut_core::project::TextStyle;
 use owncut_core::transition::{
@@ -119,8 +119,7 @@ fn text_section(ui: &mut egui::Ui, t: &mut TextStyle) {
     });
 }
 
-fn animation_section(ui: &mut egui::Ui, clip: &mut Clip) {
-    let a = &mut clip.animations;
+fn animation_section(ui: &mut egui::Ui, a: &mut Animations) {
     for (title, slot, duration) in [
         ("入場", &mut a.enter, &mut a.enter_duration),
         ("出場", &mut a.exit, &mut a.exit_duration),
@@ -149,6 +148,13 @@ fn animation_section(ui: &mut egui::Ui, clip: &mut Clip) {
         ui.add(Slider::new(&mut a.loop_period, 0.1..=10.0).logarithmic(true).text("週期（秒）"));
         ui.add(Slider::new(&mut a.loop_strength, 0.1..=3.0).text("強度"));
     }
+}
+
+fn sound_section(ui: &mut egui::Ui, clip: &mut Clip, local: f64) {
+    ui.checkbox(&mut clip.muted, "靜音此片段");
+    animated_row(ui, "音量", &mut clip.volume, local, 0.0..=4.0, 0.01);
+    ui.add(Slider::new(&mut clip.fade_in, 0.0..=10.0).text("淡入（秒）"));
+    ui.add(Slider::new(&mut clip.fade_out, 0.0..=10.0).text("淡出（秒）"));
 }
 
 fn effect_section(ui: &mut egui::Ui, clip: &mut Clip, local: f64, browse: &mut bool) {
@@ -343,6 +349,160 @@ enum Action {
     AutoSubtitle,
 }
 
+/// 選取中可編輯且符合條件的片段。
+fn batch_ids(app: &App, wanted: impl Fn(&Clip) -> bool) -> Vec<u64> {
+    let mut ids = app.editable_selection();
+    ids.retain(|&id| app.project.clip(id).is_some_and(&wanted));
+    ids
+}
+
+/// 只把有改動的欄位寫到每個片段，其他欄位保留各自的值。
+fn spread<T: PartialEq + Clone>(app: &mut App, ids: &[u64], before: &T, after: &T, set: impl Fn(&mut Clip, T)) {
+    if before == after {
+        return;
+    }
+    for &id in ids {
+        if let Some(c) = app.project.clip_mut(id) {
+            set(c, after.clone());
+        }
+    }
+}
+
+fn batch_transition(app: &mut App, ui: &mut egui::Ui) {
+    let ids = batch_ids(app, |c| c.content.is_visual());
+    if ids.is_empty() {
+        return;
+    }
+    // 主要項目優先作為範本。
+    let shared = ids.iter().rev().find_map(|&id| app.project.clip(id).and_then(|c| c.transition));
+    section(ui, "轉場（套用到選取的片段）", true, |ui| {
+        let mut kind = shared.map(|t| t.kind);
+        egui::ComboBox::from_id_salt("transition_kind_multi")
+            .selected_text(kind.map_or("加入轉場…", TransitionKind::label))
+            .show_ui(ui, |ui| {
+                for k in TransitionKind::ALL {
+                    ui.selectable_value(&mut kind, Some(k), k.label());
+                }
+            });
+        let Some(kind) = kind else {
+            ui.weak("轉場會加在與前一段緊鄰的片段開頭。");
+            return;
+        };
+        let mut t = shared.unwrap_or_else(|| ClipTransition::new(kind));
+        t.set_kind(kind);
+        if shared.is_some() {
+            transition_params(ui, &mut t);
+        }
+        // 換種類或第一次加入時套到所有交界；調參數只更新已有轉場的片段。
+        if shared.map(|s| s.kind) != Some(kind) {
+            app.set_transitions(t, &ids);
+        } else if shared != Some(t) {
+            for &id in &ids {
+                if let Some(c) = app.project.clip_mut(id).filter(|c| c.transition.is_some()) {
+                    c.transition = Some(t);
+                }
+            }
+        }
+        if shared.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("套用到選取的全部交界").clicked() {
+                    app.set_transitions(t, &ids);
+                }
+                if ui.add(icons::labeled(Icon::Trash, "移除轉場")).clicked() {
+                    for &id in &ids {
+                        if let Some(c) = app.project.clip_mut(id) {
+                            c.transition = None;
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn batch_animation(app: &mut App, ui: &mut egui::Ui) {
+    let ids = batch_ids(app, |c| c.content.is_visual());
+    let Some(before) = ids.last().and_then(|&id| app.project.clip(id)).map(|c| c.animations.clone()) else { return };
+    let mut a = before.clone();
+    section(ui, "動畫（套用到選取的片段）", true, |ui| animation_section(ui, &mut a));
+    macro_rules! field {
+        ($name:ident) => {
+            spread(app, &ids, &before.$name, &a.$name, |c, v| c.animations.$name = v);
+        };
+    }
+    field!(enter);
+    field!(enter_duration);
+    field!(exit);
+    field!(exit_duration);
+    field!(looping);
+    field!(loop_period);
+    field!(loop_strength);
+}
+
+fn batch_transform(app: &mut App, ui: &mut egui::Ui) {
+    let ids = batch_ids(app, |c| c.content.is_visual());
+    let playhead = app.playhead;
+    let local = |c: &Clip| (playhead - c.start).clamp(0.0, c.duration);
+    let Some(template) = ids.last().and_then(|&id| app.project.clip(id)).cloned() else { return };
+    section(ui, "位置與變形（套用到選取的片段）", false, |ui| {
+        for (label, name, range, speed) in [
+            ("水平", "x", -3.0..=3.0, 0.002),
+            ("垂直", "y", -3.0..=3.0, 0.002),
+            ("縮放", "scale", 0.0..=10.0, 0.005),
+            ("旋轉", "rotation", -3600.0..=3600.0, 0.5),
+            ("透明度", "opacity", 0.0..=1.0, 0.005),
+        ] {
+            let mut source = template.clone();
+            let Some(value) = source.property_mut(name) else { continue };
+            let mut v = value.at(local(&template));
+            ui.horizontal(|ui| {
+                ui.label(label);
+                if ui.add(DragValue::new(&mut v).range(range).speed(speed).max_decimals(3)).changed() {
+                    for &id in &ids {
+                        if let Some(c) = app.project.clip_mut(id) {
+                            let at = local(c);
+                            if let Some(value) = c.property_mut(name) {
+                                value.edit(at, v);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        if ui.button("重設").clicked() {
+            for &id in &ids {
+                if let Some(c) = app.project.clip_mut(id) {
+                    c.transform = Default::default();
+                }
+            }
+        }
+    });
+}
+
+fn batch_sound(app: &mut App, ui: &mut egui::Ui) {
+    let ids = batch_ids(app, |c| c.content.has_audio());
+    let Some(template) = ids.last().and_then(|&id| app.project.clip(id)).cloned() else { return };
+    let playhead = app.playhead;
+    let local = |c: &Clip| (playhead - c.start).clamp(0.0, c.duration);
+    section(ui, "聲音（套用到選取的片段）", true, |ui| {
+        let mut muted = template.muted;
+        ui.checkbox(&mut muted, "靜音");
+        spread(app, &ids, &template.muted, &muted, |c, v| c.muted = v);
+        let before = template.volume.at(local(&template));
+        let mut volume = before;
+        ui.add(Slider::new(&mut volume, 0.0..=4.0).text("音量"));
+        spread(app, &ids, &before, &volume, |c, v| {
+            let at = local(c);
+            c.volume.edit(at, v);
+        });
+        let (mut fade_in, mut fade_out) = (template.fade_in, template.fade_out);
+        ui.add(Slider::new(&mut fade_in, 0.0..=10.0).text("淡入（秒）"));
+        ui.add(Slider::new(&mut fade_out, 0.0..=10.0).text("淡出（秒）"));
+        spread(app, &ids, &template.fade_in, &fade_in, |c, v| c.fade_in = v);
+        spread(app, &ids, &template.fade_out, &fade_out, |c, v| c.fade_out = v);
+    });
+}
+
 /// 多選時的批次操作。
 fn multi_selection(app: &mut App, ui: &mut egui::Ui) {
     ui.heading(format!("已選取 {} 個片段", app.selected.len()));
@@ -351,35 +511,17 @@ fn multi_selection(app: &mut App, ui: &mut egui::Ui) {
         if ui.add(icons::labeled(Icon::Scissors, "分割")).on_hover_text("在播放點分割（S）").clicked() {
             app.split_selected();
         }
-        if ui.add(icons::labeled(Icon::Copy, "複製")).on_hover_text("Ctrl+D").clicked() {
+        if ui.add(icons::labeled(Icon::Copy, "再製")).on_hover_text("Ctrl+D").clicked() {
             app.duplicate_selected();
         }
         if ui.add(icons::labeled(Icon::Trash, "刪除")).on_hover_text("Delete").clicked() {
             app.delete_selected(false);
         }
     });
-    let editable = app.editable_selection();
-    let shared = editable.iter().rev().find_map(|&id| app.project.clip(id).and_then(|c| c.transition));
-    if let Some(mut t) = shared {
-        let before = t;
-        section(ui, "轉場（套用到選取的轉場）", true, |ui| {
-            let mut kind = t.kind;
-            egui::ComboBox::from_id_salt("transition_kind_multi").selected_text(kind.label()).show_ui(ui, |ui| {
-                for k in TransitionKind::ALL {
-                    ui.selectable_value(&mut kind, k, k.label());
-                }
-            });
-            t.set_kind(kind);
-            transition_params(ui, &mut t);
-        });
-        if t != before {
-            for &id in &editable {
-                if let Some(c) = app.project.clip_mut(id).filter(|c| c.transition.is_some()) {
-                    c.transition = Some(t);
-                }
-            }
-        }
-    }
+    batch_transition(app, ui);
+    batch_animation(app, ui);
+    batch_transform(app, ui);
+    batch_sound(app, ui);
     theme::card(ui, |ui| {
         ui.label(egui::RichText::new("特效").strong());
         let ids = app.editable_selection();
@@ -409,11 +551,14 @@ fn multi_selection(app: &mut App, ui: &mut egui::Ui) {
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
-    if app.selected.len() > 1 {
+    // 連動的影像與聲音視為同一個片段編輯。
+    let pair = app.selected_pair();
+    if app.selected.len() > 1 && pair.is_none() {
         multi_selection(app, ui);
         return;
     }
-    let Some(id) = app.selected.primary().filter(|&id| app.project.clip(id).is_some()) else {
+    let primary = pair.map(|p| p.0).or_else(|| app.selected.primary());
+    let Some(id) = primary.filter(|&id| app.project.clip(id).is_some()) else {
         project_settings(app, ui);
         return;
     };
@@ -440,6 +585,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
     let Some((track_index, _)) = app.project.find(id) else { return };
     let mut new_duration = None;
+    // 聲音來自連動片段時，聲音設定與聲音工具改作用在它身上。
+    let partner = pair.map(|p| p.1).filter(|&a| app.editable(a));
+    let mut new_speed = None;
     if app.project.tracks[track_index].locked {
         ui.colored_label(theme::WARNING, "軌道已鎖定");
         ui.disable();
@@ -470,6 +618,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 let old = clip.duration;
                 clip.set_speed(s);
                 clip.duration = clip.duration.min(old);
+                new_speed = Some((clip.speed, clip.duration));
             }
         }
     });
@@ -507,23 +656,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 *t = Default::default();
             }
         });
-        section(ui, "動畫（入場／出場／循環）", true, |ui| animation_section(ui, clip));
+        section(ui, "動畫（入場／出場／循環）", true, |ui| animation_section(ui, &mut clip.animations));
         let has_effects = !clip.effects.is_empty();
         section(ui, "特效", has_effects, |ui| effect_section(ui, clip, local, &mut browse));
     }
 
     if clip.content.has_audio() {
-        section(ui, "聲音", true, |ui| {
-            ui.checkbox(&mut clip.muted, "靜音此片段");
-            animated_row(ui, "音量", &mut clip.volume, local, 0.0..=4.0, 0.01);
-            ui.add(Slider::new(&mut clip.fade_in, 0.0..=10.0).text("淡入（秒）"));
-            ui.add(Slider::new(&mut clip.fade_out, 0.0..=10.0).text("淡出（秒）"));
-        });
+        section(ui, "聲音", true, |ui| sound_section(ui, clip, local));
     }
 
     let is_video = matches!(clip.content, Content::Video { .. });
     let is_image = matches!(clip.content, Content::Image { .. });
-    let has_audio = clip.content.has_audio();
+    let has_audio = clip.content.has_audio() || partner.is_some();
     if is_video || is_image || has_audio {
         section(ui, "AI 工具", true, |ui| {
             ui.checkbox(&mut gpu, "使用顯示卡加速");
@@ -554,6 +698,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     app.panels.use_gpu = gpu;
+    if let Some(audio) = partner {
+        if let Some(c) = app.project.clip_mut(audio) {
+            if let Some((speed, duration)) = new_speed {
+                c.speed = speed;
+                c.duration = duration.min(c.max_duration());
+            }
+            let local = (playhead - c.start).clamp(0.0, c.duration);
+            section(ui, "聲音（連動的音訊）", true, |ui| {
+                sound_section(ui, c, local);
+                ui.weak("按住 Ctrl 點選單一片段可分開調整。");
+            });
+        }
+    }
+    let sound_id = partner.unwrap_or(id);
     if browse {
         app.panels.tab = Tab::Effects;
     }
@@ -568,16 +726,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         _ => {}
     }
     if let Some(next) = edit_next {
-        app.selected.set(next);
+        app.select_clip(next);
         app.show_transition(next);
     }
     if let Some(end) = new_duration {
-        app.project.trim_end(id, end);
+        let mut ids = vec![id];
+        ids.extend(partner);
+        app.project.trim_clips(&ids, id, false, end);
     }
     match action {
         Some(Action::RemoveBackground(kind)) => app.start_matte(ui.ctx(), id, kind),
-        Some(Action::SeparateVocals) => app.start_separate(ui.ctx(), id),
-        Some(Action::AutoSubtitle) => app.start_subtitles(ui.ctx(), id),
+        Some(Action::SeparateVocals) => app.start_separate(ui.ctx(), sound_id),
+        Some(Action::AutoSubtitle) => app.start_subtitles(ui.ctx(), sound_id),
         None => {}
     }
 }
@@ -614,11 +774,14 @@ fn project_settings(app: &mut App, ui: &mut egui::Ui) {
         egui::Grid::new("shortcuts").num_columns(2).spacing(vec2(18.0, 6.0)).show(ui, |ui| {
             for (key, action) in [
                 ("空白鍵", "播放／暫停"),
-                ("Ctrl + 點擊", "加選／取消"),
+                ("Ctrl + 點擊", "單獨選取／加選"),
                 ("Shift + 點擊", "範圍選取"),
+                ("Ctrl + A", "全選"),
+                ("右鍵", "片段／軌道選單"),
                 ("S", "分割片段"),
                 ("Delete", "刪除片段"),
-                ("Ctrl + D", "複製片段"),
+                ("Ctrl + C / X / V", "複製／剪下／貼上"),
+                ("Ctrl + D", "再製片段"),
                 ("Ctrl + Z / Y", "復原／重做"),
                 ("← →", "逐格移動"),
             ] {

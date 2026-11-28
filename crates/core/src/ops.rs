@@ -62,7 +62,12 @@ pub fn split_av(mut clip: Clip) -> (Clip, Option<Clip>) {
 
 /// 放入片段，影片的聲音另放到音訊軌。回傳新增的 id（影像在前）。
 pub fn add_separated(project: &mut Project, clip: Clip) -> Vec<u64> {
-    let (clip, audio) = split_av(clip);
+    let (mut clip, mut audio) = split_av(clip);
+    if let Some(audio) = &mut audio {
+        let link = project.new_id();
+        clip.link = Some(link);
+        audio.link = Some(link);
+    }
     std::iter::once(clip).chain(audio).map(|c| project.add_clip(c)).collect()
 }
 

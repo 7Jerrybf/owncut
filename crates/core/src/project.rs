@@ -153,6 +153,9 @@ pub struct Clip {
     /// 從同軌前一個相鄰片段進入本片段的轉場。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<ClipTransition>,
+    /// 同一組編號的片段彼此連動（匯入影片時分開的影像與聲音）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<u64>,
 }
 
 fn one() -> f64 {
@@ -183,6 +186,7 @@ impl Clip {
             matte: None,
             is_subtitle: false,
             transition: None,
+            link: None,
         }
     }
 
@@ -312,6 +316,7 @@ impl Project {
         p.width = p.width.clamp(16, 8192) & !1;
         p.height = p.height.clamp(16, 8192) & !1;
         p.fps = if p.fps.is_finite() { p.fps.clamp(1.0, 240.0) } else { 30.0 };
+        p.link_separated();
         Ok(p)
     }
 
@@ -357,11 +362,149 @@ impl Project {
         copy.id = self.new_id();
         copy.name = format!("{} 複本", copy.name);
         copy.locked = false;
+        let mut links = Vec::with_capacity(copy.clips.len());
         for clip in &mut copy.clips {
             clip.id = self.new_id();
+            links.push((clip.id, clip.link.take()));
         }
         self.tracks.insert(index + 1, copy);
+        self.link_copies(&links);
         Some(index + 1)
+    }
+
+    /// 與 `id` 連動的所有片段（含自己）。影像排在最後，作為選取時的主要項目。
+    pub fn linked(&self, id: u64) -> Vec<u64> {
+        let Some(link) = self.clip(id).and_then(|c| c.link) else { return vec![id] };
+        let mut group: Vec<&Clip> = self.clips().filter(|c| c.link == Some(link)).collect();
+        group.sort_by_key(|c| (c.content.is_visual(), c.id == id));
+        group.into_iter().map(|c| c.id).collect()
+    }
+
+    /// 複製或分割出的片段 `(新 id, 原本的連動編號)`：原本同組的新片段彼此連動。
+    fn link_copies(&mut self, copies: &[(u64, Option<u64>)]) {
+        let mut done = Vec::new();
+        for &(_, old) in copies {
+            let Some(old) = old.filter(|o| !done.contains(o)) else { continue };
+            done.push(old);
+            let members: Vec<u64> = copies.iter().filter(|c| c.1 == Some(old)).map(|c| c.0).collect();
+            if members.len() < 2 {
+                continue;
+            }
+            let link = self.new_id();
+            for id in members {
+                if let Some(c) = self.clip_mut(id) {
+                    c.link = Some(link);
+                }
+            }
+        }
+    }
+
+    /// 舊專案沒有連動資訊：同素材、同時間的無聲影像與音訊片段配成一組。
+    fn link_separated(&mut self) {
+        let silent: Vec<Clip> = self
+            .clips()
+            .filter(|c| c.link.is_none() && matches!(c.content, Content::Video { has_audio: false, .. }))
+            .cloned()
+            .collect();
+        for video in silent {
+            let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+            let found = self.clips().find(|c| {
+                c.link.is_none()
+                    && matches!(c.content, Content::Audio { .. })
+                    && c.content.path() == video.content.path()
+                    && near(c.start, video.start)
+                    && near(c.duration, video.duration)
+                    && near(c.source_in, video.source_in)
+            });
+            let Some(audio) = found.map(|c| c.id) else { continue };
+            let link = self.new_id();
+            for id in [video.id, audio] {
+                if let Some(c) = self.clip_mut(id) {
+                    c.link = Some(link);
+                }
+            }
+        }
+    }
+
+    /// 複製片段，整組平移 `offset` 秒。回傳新片段的 id。
+    pub fn duplicate_clips(&mut self, ids: &[u64], offset: f64) -> Vec<u64> {
+        let clips: Vec<Clip> = ids.iter().filter_map(|&id| self.clip(id)).cloned().collect();
+        let mut copies = Vec::with_capacity(clips.len());
+        for mut c in clips {
+            let link = c.link.take();
+            c.start += offset;
+            copies.push((self.add_clip(c), link));
+        }
+        self.link_copies(&copies);
+        copies.into_iter().map(|c| c.0).collect()
+    }
+
+    /// 貼上 `(原軌道 id, 片段)`：最早的片段落在 `at`，其他保持相對位置。
+    /// 原軌道放得下就放回原軌道，否則找其他空軌道。回傳新片段的 id。
+    pub fn paste_clips(&mut self, clips: &[(u64, Clip)], at: f64) -> Vec<u64> {
+        let first = clips.iter().map(|(_, c)| c.start).fold(f64::MAX, f64::min);
+        let mut copies = Vec::with_capacity(clips.len());
+        for (source, clip) in clips {
+            let mut clip = clip.clone();
+            let link = clip.link.take();
+            clip.start = (clip.start - first + at).max(0.0);
+            let wanted = if clip.content.is_visual() { TrackKind::Video } else { TrackKind::Audio };
+            let original = self.tracks.iter().position(|t| {
+                t.id == *source && t.kind == wanted && !t.locked && t.is_free(clip.start, clip.duration, None)
+            });
+            let track = original.unwrap_or_else(|| self.free_track(wanted, clip.start, clip.duration));
+            let id = self.insert_clip(track, clip).expect("選定的軌道必定可放入");
+            copies.push((id, link));
+        }
+        self.link_copies(&copies);
+        copies.into_iter().map(|c| c.0).collect()
+    }
+
+    /// 在 `at` 切割多個片段。回傳後半段 id；全部都切不了時回傳錯誤。
+    pub fn split_clips(&mut self, ids: &[u64], at: f64) -> Result<Vec<u64>> {
+        let mut right = Vec::new();
+        let mut failure = None;
+        for &id in ids {
+            let link = self.clip(id).and_then(|c| c.link);
+            match self.split_clip(id, at) {
+                Ok(new) => right.push((new, link)),
+                Err(e) => failure = Some(e),
+            }
+        }
+        match failure {
+            Some(e) if right.is_empty() => Err(e),
+            _ => {
+                self.link_copies(&right);
+                Ok(right.into_iter().map(|c| c.0).collect())
+            }
+        }
+    }
+
+    /// 一起裁切多個片段：`grabbed` 的邊緣移到 `to`，其他片段移動相同距離。
+    /// 任一片段受限時，整組只移到它能到的位置。
+    pub fn trim_clips(&mut self, ids: &[u64], grabbed: u64, at_start: bool, to: f64) {
+        let edge = |p: &Project, id: u64| p.clip(id).map(|c| if at_start { c.start } else { c.end() });
+        let trim = |p: &mut Project, id: u64, to: f64| {
+            if at_start { p.trim_start(id, to) } else { p.trim_end(id, to) }
+        };
+        let Some(from) = edge(self, grabbed) else { return };
+        let mut delta = to - from;
+        if ids.len() > 1 {
+            for &id in ids {
+                let Some(old) = edge(self, id) else { continue };
+                let mut probe = self.clone();
+                trim(&mut probe, id, old + delta);
+                let moved = edge(&probe, id).map_or(0.0, |new| new - old);
+                if moved.abs() < delta.abs() {
+                    delta = moved;
+                }
+            }
+        }
+        for &id in ids {
+            if let Some(old) = edge(self, id) {
+                trim(self, id, old + delta);
+            }
+        }
     }
 
     /// 新軌道的預設名稱，依同類軌道數量編號。
@@ -479,6 +622,8 @@ impl Project {
         right.animations.enter = Default::default();
         right.fade_in = 0.0;
         right.transition = None;
+        // 後半段不沿用原本的連動；整組分割時由 `split_clips` 重新配對。
+        right.link = None;
         right.id = self.new_id();
         let right_id = right.id;
         self.tracks[t].clips[c] = left;
@@ -629,6 +774,79 @@ mod tests {
         assert_eq!(p.clip(c).unwrap().start, 6.0);
         // 不能移到音訊軌。
         assert!(!p.move_clips(&[(a, 0, 1.0)]));
+    }
+
+    fn separated(p: &mut Project, start: f64) -> Vec<u64> {
+        let content = Content::Video { path: "v.mp4".into(), width: 64, height: 36, source_duration: 20.0, has_audio: true };
+        crate::ops::add_separated(p, Clip::new("v", content, start, 4.0))
+    }
+
+    #[test]
+    fn linked_clips_stay_paired_through_edits() {
+        let mut p = Project::default();
+        let pair = separated(&mut p, 0.0);
+        let (video, audio) = (pair[0], pair[1]);
+        assert_eq!(p.linked(audio), [audio, video]);
+        assert_eq!(p.linked(video), [audio, video]);
+        let right = p.split_clips(&pair, 2.0).unwrap();
+        assert_eq!(p.linked(right[0]).len(), 2);
+        assert_eq!(p.linked(video).len(), 2);
+        assert!(!p.linked(video).contains(&right[0]));
+        let copies = p.duplicate_clips(&pair, 10.0);
+        assert_eq!(p.linked(copies[0]).len(), 2);
+        assert!(!p.linked(video).contains(&copies[0]));
+        // 只分割其中一邊時，新的後半段沒有連動。
+        let alone = p.split_clips(&[copies[0]], 11.0).unwrap();
+        assert_eq!(p.linked(alone[0]), alone);
+    }
+
+    #[test]
+    fn pasting_keeps_layout_tracks_and_links() {
+        let mut p = Project::default();
+        let pair = separated(&mut p, 1.0);
+        let copied: Vec<(u64, Clip)> = pair
+            .iter()
+            .map(|&id| {
+                let (t, c) = p.find(id).unwrap();
+                (p.tracks[t].id, p.tracks[t].clips[c].clone())
+            })
+            .collect();
+        let pasted = p.paste_clips(&copied, 10.0);
+        for (&old, &new) in pair.iter().zip(&pasted) {
+            assert_eq!(p.clip(new).unwrap().start, 10.0);
+            assert_eq!(p.find(new).unwrap().0, p.find(old).unwrap().0);
+        }
+        assert_eq!(p.linked(pasted[0]).len(), 2);
+        assert!(!p.linked(pair[0]).contains(&pasted[0]));
+        // 同一位置再貼一次會改放到其他軌道。
+        let again = p.paste_clips(&copied, 10.0);
+        assert_ne!(p.find(again[0]).unwrap().0, p.find(pasted[0]).unwrap().0);
+    }
+
+    #[test]
+    fn group_trim_stops_at_the_tightest_clip() {
+        let mut p = Project::default();
+        let pair = separated(&mut p, 0.0);
+        let (video, audio) = (pair[0], pair[1]);
+        // 只有音訊軌後方有片段擋住。
+        let track = p.find(audio).unwrap().0;
+        let blocker = Content::Audio { path: "a.wav".into(), source_duration: 9.0 };
+        p.insert_clip(track, Clip::new("a", blocker, 6.0, 1.0)).unwrap();
+        p.trim_clips(&pair, video, false, 12.0);
+        assert_eq!((p.clip(video).unwrap().end(), p.clip(audio).unwrap().end()), (6.0, 6.0));
+        p.trim_clips(&pair, video, true, 1.0);
+        assert_eq!((p.clip(video).unwrap().start, p.clip(audio).unwrap().start), (1.0, 1.0));
+    }
+
+    #[test]
+    fn old_projects_pair_separated_audio() {
+        let mut p = Project::default();
+        let pair = separated(&mut p, 1.0);
+        for id in &pair {
+            p.clip_mut(*id).unwrap().link = None;
+        }
+        p.link_separated();
+        assert_eq!(p.linked(pair[0]).len(), 2);
     }
 
     #[test]

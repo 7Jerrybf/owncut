@@ -5,8 +5,9 @@ use super::theme;
 use super::thumbs::{PEAKS_PER_SECOND, Thumbs};
 use super::App;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+use owncut_core::anim::{LoopAnim, Transition};
 use owncut_core::effects::Effect;
-use owncut_core::transition::{ClipTransition, SpanDrag};
+use owncut_core::transition::{ClipTransition, SpanDrag, TransitionKind};
 use owncut_core::{Clip, Content, Project, Track, TrackKind};
 
 pub const HEADER_W: f32 = 176.0;
@@ -51,11 +52,13 @@ pub struct View {
     pub scroll: f64,
     pub snap: bool,
     pub drag: Option<Drag>,
+    /// 在片段上按右鍵時的時間，供「在此處分割」使用。
+    pub menu_time: f64,
 }
 
 impl Default for View {
     fn default() -> Self {
-        Self { pixels_per_second: 60.0, scroll: 0.0, snap: true, drag: None }
+        Self { pixels_per_second: 60.0, scroll: 0.0, snap: true, drag: None, menu_time: 0.0 }
     }
 }
 
@@ -288,7 +291,7 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         if ui.add_enabled(selected, icons::button(Icon::Ripple)).on_hover_text("波紋刪除：後方片段遞補（Shift+Delete）").clicked() {
             app.delete_selected(true);
         }
-        if ui.add_enabled(selected, icons::button(Icon::Copy)).on_hover_text("複製片段（Ctrl+D）").clicked() {
+        if ui.add_enabled(selected, icons::button(Icon::Copy)).on_hover_text("再製片段（Ctrl+D）").clicked() {
             app.duplicate_selected();
         }
         ui.separator();
@@ -568,10 +571,148 @@ fn transition_markers(
     }
 }
 
+/// 片段右鍵選單的操作，套用到目前選取的所有片段。
+#[derive(Clone, Copy)]
+enum ClipAction {
+    SplitHere,
+    SplitAtPlayhead,
+    Cut,
+    Copy,
+    Paste,
+    Duplicate,
+    Delete,
+    RippleDelete,
+    Transition(Option<TransitionKind>),
+    Enter(Transition),
+    Exit(Transition),
+    Loop(LoopAnim),
+    Mute(bool),
+}
+
+/// 片段右鍵選單的內容。
+fn clip_menu(ui: &mut egui::Ui, app: &App) -> Option<ClipAction> {
+    let mut action = None;
+    let selected = || app.selected.items().iter().filter_map(|&id| app.project.clip(id));
+    let editable = !app.editable_selection().is_empty();
+    let visual = selected().any(|c| c.content.is_visual());
+    let sounds: Vec<&Clip> = selected().filter(|c| c.content.has_audio()).collect();
+    ui.set_min_width(190.0);
+    if app.selected.len() > 1 {
+        ui.label(egui::RichText::new(format!("已選取 {} 個片段", app.selected.len())).small().color(theme::MUTED));
+    }
+    let item = |ui: &mut egui::Ui, button: egui::Button, chosen: ClipAction, action: &mut Option<ClipAction>| {
+        if ui.add_enabled(editable, button).clicked() {
+            *action = Some(chosen);
+            ui.close();
+        }
+    };
+    item(ui, icons::labeled(Icon::Scissors, "在此處分割"), ClipAction::SplitHere, &mut action);
+    item(ui, egui::Button::new("在播放點分割").shortcut_text("S"), ClipAction::SplitAtPlayhead, &mut action);
+    ui.separator();
+    item(ui, egui::Button::new("剪下").shortcut_text("Ctrl+X"), ClipAction::Cut, &mut action);
+    // 複製不修改專案，鎖定軌道上的片段也能複製。
+    if ui.add(icons::labeled(Icon::Copy, "複製").shortcut_text("Ctrl+C")).clicked() {
+        action = Some(ClipAction::Copy);
+        ui.close();
+    }
+    let paste = egui::Button::new("貼到播放點").shortcut_text("Ctrl+V");
+    if ui.add_enabled(!app.clipboard.is_empty(), paste).clicked() {
+        action = Some(ClipAction::Paste);
+        ui.close();
+    }
+    item(ui, egui::Button::new("再製").shortcut_text("Ctrl+D"), ClipAction::Duplicate, &mut action);
+    ui.separator();
+    item(ui, icons::labeled(Icon::Trash, "刪除").shortcut_text("Delete"), ClipAction::Delete, &mut action);
+    item(ui, icons::labeled(Icon::Ripple, "波紋刪除").shortcut_text("Shift+Delete"), ClipAction::RippleDelete, &mut action);
+    if visual {
+        ui.separator();
+        ui.add_enabled_ui(editable, |ui| {
+            ui.menu_button("轉場", |ui| {
+                for kind in TransitionKind::ALL {
+                    item(ui, egui::Button::new(kind.label()), ClipAction::Transition(Some(kind)), &mut action);
+                }
+                ui.separator();
+                item(ui, egui::Button::new("移除轉場"), ClipAction::Transition(None), &mut action);
+            });
+            ui.menu_button("入場動畫", |ui| {
+                for a in Transition::ALL {
+                    item(ui, egui::Button::new(a.label()), ClipAction::Enter(a), &mut action);
+                }
+            });
+            ui.menu_button("出場動畫", |ui| {
+                for a in Transition::ALL {
+                    item(ui, egui::Button::new(a.label()), ClipAction::Exit(a), &mut action);
+                }
+            });
+            ui.menu_button("循環動畫", |ui| {
+                for a in LoopAnim::ALL {
+                    item(ui, egui::Button::new(a.label()), ClipAction::Loop(a), &mut action);
+                }
+            });
+        });
+    }
+    if !sounds.is_empty() {
+        ui.separator();
+        let muted = sounds.iter().all(|c| c.muted);
+        let label = if muted { "取消靜音" } else { "靜音" };
+        item(ui, egui::Button::new(label), ClipAction::Mute(!muted), &mut action);
+    }
+    action
+}
+
+fn apply_clip_action(app: &mut App, ctx: &egui::Context, action: ClipAction) {
+    let ids = app.editable_selection();
+    let each = |app: &mut App, change: &dyn Fn(&mut Clip)| {
+        for &id in &ids {
+            if let Some(c) = app.project.clip_mut(id) {
+                change(c);
+            }
+        }
+    };
+    match action {
+        ClipAction::SplitHere => app.split_selected_at(app.view.menu_time),
+        ClipAction::SplitAtPlayhead => app.split_selected(),
+        ClipAction::Cut => app.cut_selected(ctx),
+        ClipAction::Copy => app.copy_selected(ctx),
+        ClipAction::Paste => app.paste(),
+        ClipAction::Duplicate => app.duplicate_selected(),
+        ClipAction::Delete => app.delete_selected(false),
+        ClipAction::RippleDelete => app.delete_selected(true),
+        ClipAction::Transition(Some(kind)) => {
+            app.set_transitions(ClipTransition::new(kind), &ids);
+            if let Some(id) = app.selected.primary() {
+                app.show_transition(id);
+            }
+        }
+        ClipAction::Transition(None) => each(app, &|c| c.transition = None),
+        ClipAction::Enter(a) => each(app, &|c| {
+            if c.content.is_visual() {
+                c.animations.enter = a;
+            }
+        }),
+        ClipAction::Exit(a) => each(app, &|c| {
+            if c.content.is_visual() {
+                c.animations.exit = a;
+            }
+        }),
+        ClipAction::Loop(a) => each(app, &|c| {
+            if c.content.is_visual() {
+                c.animations.looping = a;
+            }
+        }),
+        ClipAction::Mute(muted) => each(app, &|c| {
+            if c.content.has_audio() {
+                c.muted = muted;
+            }
+        }),
+    }
+}
+
 /// 軌道右鍵選單中，需要在畫完所有軌道後才能執行的操作。
 #[derive(Clone, Copy)]
 enum TrackAction {
     SelectAll,
+    Paste,
     InsertAbove,
     InsertBelow,
     Duplicate,
@@ -581,7 +722,13 @@ enum TrackAction {
 }
 
 /// 軌道右鍵選單。改名與開關直接修改軌道，其餘操作交給呼叫端。
-fn track_menu(response: &egui::Response, track: &mut Track, index: usize, count: usize) -> Option<TrackAction> {
+fn track_menu(
+    response: &egui::Response,
+    track: &mut Track,
+    index: usize,
+    count: usize,
+    can_paste: bool,
+) -> Option<TrackAction> {
     let mut action = None;
     let kind = match track.kind {
         TrackKind::Video => "影片軌",
@@ -605,6 +752,7 @@ fn track_menu(response: &egui::Response, track: &mut Track, index: usize, count:
             }
         };
         item(ui, !track.clips.is_empty(), egui::Button::new("選取軌道上所有片段"), TrackAction::SelectAll);
+        item(ui, can_paste, egui::Button::new("貼到播放點").shortcut_text("Ctrl+V"), TrackAction::Paste);
         ui.separator();
         item(ui, true, egui::Button::new(format!("在上方新增{kind}")), TrackAction::InsertAbove);
         item(ui, true, egui::Button::new(format!("在下方新增{kind}")), TrackAction::InsertBelow);
@@ -619,8 +767,9 @@ fn track_menu(response: &egui::Response, track: &mut Track, index: usize, count:
 
 fn apply_track_action(app: &mut App, index: usize, action: TrackAction) {
     match action {
+        TrackAction::Paste => app.paste(),
         TrackAction::SelectAll => {
-            app.selected.replace(app.project.tracks[index].clips.iter().map(|c| c.id).collect());
+            app.select_clips(app.project.tracks[index].clips.iter().map(|c| c.id).collect());
         }
         // 畫面上方 = 索引較大。
         TrackAction::InsertAbove | TrackAction::InsertBelow => {
@@ -666,9 +815,12 @@ fn tracks(
     ui.spacing_mut().item_spacing.y = ROW_GAP;
     let mut rows: Vec<(usize, Rect)> = Vec::with_capacity(count);
     let mut track_action = None;
+    let can_paste = !app.clipboard.is_empty();
     let mut clicked = None;
     let mut started: Option<(u64, DragMode, f64)> = None;
     let mut dropped = None;
+    let mut right_clicked = None;
+    let mut clip_action = None;
     let mut dropped_transition = None;
     let mut markers = TransitionInput::default();
     let pps = app.view.pixels_per_second;
@@ -751,7 +903,7 @@ fn tracks(
         }
         toggle(ui, "lock", &mut track.locked, Icon::Lock, Icon::Unlock, "鎖定");
         for response in &menu_targets {
-            if let Some(action) = track_menu(response, track, index, count) {
+            if let Some(action) = track_menu(response, track, index, count, can_paste) {
                 track_action = Some((index, action));
             }
         }
@@ -828,7 +980,16 @@ fn tracks(
             if response.clicked() {
                 clicked = Some(clip.id);
             }
-            if response.drag_started() {
+            if response.secondary_clicked() {
+                let at = response.interact_pointer_pos().map_or(app.playhead, |p| t_of(p.x));
+                right_clicked = Some((clip.id, at));
+            }
+            response.context_menu(|ui| {
+                if let Some(action) = clip_menu(ui, app) {
+                    clip_action = Some(action);
+                }
+            });
+            if response.drag_started_by(egui::PointerButton::Primary) {
                 // 以按下的位置判斷抓到哪裡。
                 let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(rect.center());
                 started = Some((clip.id, edge(press), t_of(press.x) - clip.start));
@@ -841,27 +1002,57 @@ fn tracks(
     }
 
     if let Some(id) = markers.clicked {
-        app.selected.set(id);
+        app.select_clip(id);
     }
     if let Some(c) = markers.removed.and_then(|id| app.project.clip_mut(id)) {
         c.transition = None;
     }
     if let Some((id, mode, grab)) = markers.started {
         // 右側面板跟著顯示這個轉場。
-        app.selected.set(id);
+        app.select_clip(id);
         app.view.drag = Some(Drag { id, mode, grab });
     }
 
     if let Some(id) = clicked {
-        let project = &app.project;
-        app.selected.click(id, modifiers, |&a, &b| clips_between(project, a, b));
+        if modifiers.shift {
+            let project = &app.project;
+            app.selected.click(id, modifiers, |&a, &b| clips_between(project, a, b));
+            app.include_linked();
+        } else if modifiers.command {
+            app.toggle_clip(id);
+        } else {
+            app.select_clip(id);
+        }
+    }
+
+    // 在未選取的片段上按右鍵時先改選它；已選取的保留整組。
+    if let Some((id, at)) = right_clicked {
+        app.view.menu_time = at;
+        if !app.selected.contains(&id) {
+            if modifiers.command {
+                app.selected.set(id);
+            } else {
+                app.select_clip(id);
+            }
+        }
     }
 
     if let Some((id, mode, grab)) = started {
         // 拖曳已選取的片段時保留整組；拖曳其他片段則改選它。
         if !app.selected.contains(&id) {
-            let keep = if modifiers.shift { egui::Modifiers::COMMAND } else { modifiers };
-            app.selected.click(id, keep, |_, &b| vec![b]);
+            if modifiers.shift {
+                app.selected.click(id, egui::Modifiers::COMMAND, |_, &b| vec![b]);
+                app.include_linked();
+            } else if modifiers.command {
+                app.toggle_clip(id);
+            } else {
+                app.select_clip(id);
+            }
+        } else if modifiers.command && app.project.linked(id).len() == app.selected.len() {
+            // Ctrl 拖曳連動組中的一段：只移動它。
+            if app.project.linked(id).iter().all(|i| app.selected.contains(i)) {
+                app.selected.set(id);
+            }
         }
         if app.editable(id) {
             app.view.drag = Some(Drag { id, mode, grab });
@@ -877,6 +1068,12 @@ fn tracks(
             let snapping = app.view.snap;
             let moving = match drag.mode {
                 DragMode::Move if app.selected.contains(&drag.id) => app.editable_selection(),
+                // 裁切時帶著一起選取的連動片段。
+                DragMode::TrimStart | DragMode::TrimEnd => {
+                    let mut ids = app.project.linked(drag.id);
+                    ids.retain(|&i| i == drag.id || (app.selected.contains(&i) && app.editable(i)));
+                    ids
+                }
                 _ => vec![drag.id],
             };
             let snap = |t: f64| {
@@ -917,11 +1114,11 @@ fn tracks(
                 }
                 DragMode::TrimStart => {
                     let v = snap(t).unwrap_or(t);
-                    app.project.trim_start(drag.id, v);
+                    app.project.trim_clips(&moving, drag.id, true, v);
                 }
                 DragMode::TrimEnd => {
                     let v = snap(t).unwrap_or(t);
-                    app.project.trim_end(drag.id, v);
+                    app.project.trim_clips(&moving, drag.id, false, v);
                 }
                 DragMode::Move => {
                     let raw = (t - drag.grab).max(0.0);
@@ -945,6 +1142,9 @@ fn tracks(
     }
     if let Some((transition, id)) = dropped_transition {
         app.apply_transition(transition, Some(id));
+    }
+    if let Some(action) = clip_action {
+        apply_clip_action(app, ui.ctx(), action);
     }
     if let Some((index, action)) = track_action {
         apply_track_action(app, index, action);
@@ -986,6 +1186,25 @@ mod tests {
         assert_eq!(position(&app), index);
         apply_track_action(&mut app, index, TrackAction::MoveUp);
         assert_eq!(position(&app), index + 1);
+    }
+
+    #[test]
+    fn clip_actions_apply_to_the_whole_selection() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(ctx.clone());
+        let solid = |start| Clip::new("c", Content::Solid { color: [255, 0, 0, 255] }, start, 2.0);
+        let ids: Vec<u64> = [0.0, 2.0, 4.0].into_iter().map(|s| app.project.add_clip(solid(s))).collect();
+        app.selected.replace(ids.clone());
+        apply_clip_action(&mut app, &ctx, ClipAction::Transition(Some(TransitionKind::Circle)));
+        apply_clip_action(&mut app, &ctx, ClipAction::Enter(Transition::Fade));
+        assert_eq!(app.project.clips().filter(|c| c.transition.is_some()).count(), 2);
+        assert!(app.project.clips().all(|c| c.animations.enter == Transition::Fade));
+        app.view.menu_time = 1.0;
+        apply_clip_action(&mut app, &ctx, ClipAction::SplitHere);
+        assert_eq!(app.project.clips().count(), 4);
+        app.selected.replace(ids);
+        apply_clip_action(&mut app, &ctx, ClipAction::Delete);
+        assert_eq!(app.project.clips().count(), 1);
     }
 
     #[test]
