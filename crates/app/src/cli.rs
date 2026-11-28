@@ -1,0 +1,181 @@
+//! 命令列介面。
+
+use anyhow::{Context, Result, bail};
+use owncut_core::ai::{matting, separate, subtitles};
+use owncut_core::export::{self, Codec, ExportSettings};
+use owncut_core::{Project, Task, download, ffmpeg, script, srt, tts};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Instant;
+
+const HELP: &str = "OwnCut 影片編輯器
+
+  owncut                                開啟圖形介面
+  owncut <專案.json>                     以圖形介面開啟專案
+  owncut run <腳本.rhai> [專案.json]      執行腳本
+  owncut export <專案.json> <輸出.mp4> [--preset 4k|1440p|1080p|720p|480p]
+                [--codec h264|h265|av1] [--software] [--quality 0-51]
+  owncut download <網址> [資料夾] [--height 1080] [--audio]
+  owncut subtitle <媒體> [輸出.srt] [--lang auto|zh|en] [--model base|small|large]
+  owncut separate <媒體>                  分離人聲與伴奏
+  owncut matte <媒體> [--model person|general]  產生去背遮罩
+  owncut tts <文字> [--voice 名稱]
+  owncut voices                          列出語音
+  owncut doctor                          檢查外部工具";
+
+/// 取出 `--name value`。
+fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
+    let Some(i) = args.iter().position(|a| a == name) else { return Ok(None) };
+    if i + 1 >= args.len() {
+        bail!("{name} 需要一個值");
+    }
+    let value = args.remove(i + 1);
+    args.remove(i);
+    Ok(Some(value))
+}
+
+fn flag(args: &mut Vec<String>, name: &str) -> bool {
+    let before = args.len();
+    args.retain(|a| a != name);
+    args.len() != before
+}
+
+fn console_task() -> Task {
+    let last = Mutex::new((String::new(), Instant::now()));
+    Task::with_listener(move |fraction, message| {
+        let mut last = last.lock().unwrap();
+        let line = if fraction >= 0.0 { format!("{message} {:3.0}%", fraction * 100.0) } else { message.to_string() };
+        // 限制更新頻率，但完成訊息一定顯示。
+        if line != last.0 && (last.1.elapsed().as_millis() > 200 || fraction >= 1.0) {
+            eprint!("\r{line:<70}");
+            let _ = std::io::stderr().flush();
+            *last = (line, Instant::now());
+        }
+    })
+}
+
+fn arg<'a>(args: &'a [String], i: usize, what: &str) -> Result<&'a str> {
+    args.get(i).map(String::as_str).with_context(|| format!("缺少參數：{what}\n\n{HELP}"))
+}
+
+pub fn run(args: &[String]) -> Result<()> {
+    let mut args = args.to_vec();
+    let command = args.remove(0);
+    let task = console_task();
+    match command.as_str() {
+        "run" => {
+            let path = PathBuf::from(arg(&args, 0, "腳本")?);
+            let source = std::fs::read_to_string(&path).with_context(|| format!("無法讀取 {}", path.display()))?;
+            let project = match args.get(1) {
+                Some(p) => Project::load(Path::new(p))?,
+                None => Project::default(),
+            };
+            // 腳本內的相對路徑以腳本所在資料夾為準。
+            let base = std::path::absolute(&path)?.parent().map(Path::to_path_buf).context("無效路徑")?;
+            script::run(&source, project, &base, &task, |s| println!("{s}"))?;
+        }
+        "export" => {
+            let preset = option(&mut args, "--preset")?.unwrap_or_else(|| "1080p".into());
+            let codec = option(&mut args, "--codec")?.unwrap_or_else(|| "h264".into());
+            let quality = option(&mut args, "--quality")?;
+            let software = flag(&mut args, "--software");
+            let project = Project::load(Path::new(arg(&args, 0, "專案檔")?))?;
+            let (_, _, short) =
+                export::PRESETS.into_iter().find(|p| p.0 == preset).with_context(|| format!("未知預設 {preset}"))?;
+            let mut settings = ExportSettings::new(&project, arg(&args, 1, "輸出檔")?, short);
+            settings.codec = Codec::from_key(&codec).context("未知編碼")?;
+            settings.hardware = !software;
+            if let Some(q) = quality {
+                settings.quality = q.parse().context("--quality 需為整數")?;
+            }
+            export::export(&project, &settings, &task)?;
+            eprintln!();
+            println!("{}", settings.output.display());
+        }
+        "download" => {
+            let height = option(&mut args, "--height")?;
+            let audio_only = flag(&mut args, "--audio");
+            let mut options = download::Options { audio_only, ..Default::default() };
+            if let Some(h) = height {
+                options.max_height = Some(h.parse().context("--height 需為整數")?);
+            }
+            let dir = args.get(1).map(PathBuf::from).unwrap_or_else(download::default_dir);
+            let file = download::download(arg(&args, 0, "網址")?, &dir, &options, &task)?;
+            eprintln!();
+            println!("{}", file.display());
+        }
+        "subtitle" => {
+            let mut options = subtitles::Options::default();
+            if let Some(l) = option(&mut args, "--lang")? {
+                options.language = l;
+            }
+            if let Some(m) = option(&mut args, "--model")? {
+                options.model = subtitles::WhisperModel::from_key(&m).context("未知模型")?;
+            }
+            let input = PathBuf::from(arg(&args, 0, "媒體檔")?);
+            let output = args.get(1).map(PathBuf::from).unwrap_or_else(|| input.with_extension("srt"));
+            let info = ffmpeg::probe(&input)?;
+            let segments = subtitles::transcribe(&input, 0.0, info.duration, &options, &task)?;
+            std::fs::write(&output, srt::write(&segments))?;
+            eprintln!();
+            println!("{}（{} 段）", output.display(), segments.len());
+        }
+        "separate" => {
+            let stems = separate::separate(Path::new(arg(&args, 0, "媒體檔")?), true, &task)?;
+            eprintln!();
+            println!("{}\n{}", stems.vocals.display(), stems.instrumental.display());
+        }
+        "matte" => {
+            let model = option(&mut args, "--model")?.unwrap_or_else(|| "person".into());
+            let model = matting::MatteModel::from_key(&model).context("未知模型")?;
+            let input = Path::new(arg(&args, 0, "媒體檔")?);
+            let info = ffmpeg::probe(input)?;
+            let matte = matting::remove_background(input, 0.0, info.duration, model, true, &task)?;
+            eprintln!();
+            println!("{}", matte.path.display());
+        }
+        "tts" => {
+            let voice = option(&mut args, "--voice")?.unwrap_or_default();
+            let path = tts::synthesize(arg(&args, 0, "文字")?, &voice, 0, &task)?;
+            eprintln!();
+            println!("{}", path.display());
+        }
+        "voices" => {
+            for v in tts::voices() {
+                println!("{}\t{}", v.id, v.label);
+            }
+        }
+        "doctor" => doctor(),
+        "help" | "--help" | "-h" => println!("{HELP}"),
+        other => bail!("未知指令：{other}\n\n{HELP}"),
+    }
+    Ok(())
+}
+
+fn doctor() {
+    for (name, version_flag, need) in [
+        ("ffmpeg", "-version", "必要"),
+        ("ffprobe", "-version", "必要"),
+        ("yt-dlp", "--version", "網址下載"),
+        ("node", "--version", "YouTube 下載（或 deno）"),
+        ("deno", "--version", "YouTube 下載（或 node）"),
+        ("edge-tts", "--version", "選用：線上語音"),
+    ] {
+        let found = ffmpeg::command(ffmpeg::tool(name)).arg(version_flag).output().ok().filter(|o| o.status.success());
+        match found {
+            Some(o) => println!("✔ {name:<9} {}", String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("")),
+            None => println!("✘ {name:<9} 未安裝（{need}）"),
+        }
+    }
+    let whisper = ffmpeg::ffmpeg()
+        .args(["-h", "filter=whisper"])
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("model"));
+    println!("{} ffmpeg whisper 濾鏡（自動字幕）", if whisper { "✔" } else { "✘" });
+    for codec in Codec::ALL {
+        let ok = export::nvenc_available(codec);
+        println!("{} NVENC {}", if ok { "✔" } else { "－" }, codec.label());
+    }
+    println!("資料目錄：{}", owncut_core::ai::data_dir().display());
+}

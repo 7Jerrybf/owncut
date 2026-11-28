@@ -1,0 +1,14 @@
+[package]
+name = "owncut"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+owncut-core = { path = "../core" }
+anyhow.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui_extras.workspace = true
+rfd.workspace = true
+cpal.workspace = true

@@ -1,0 +1,113 @@
+# OwnCut
+
+用 Rust 寫的桌面影片編輯器。影像合成自行實作（預覽與匯出走同一條路徑），解碼與編碼交給 FFmpeg。
+
+## 需求
+
+| 工具 | 用途 | 安裝（Windows） |
+|---|---|---|
+| FFmpeg 8 以上（需含 `whisper` 濾鏡，Gyan full build） | 必要 | `winget install Gyan.FFmpeg` |
+| yt-dlp | 網址下載 | `winget install yt-dlp.yt-dlp` |
+| Node.js 或 Deno | YouTube 下載 | `winget install DenoLand.Deno` |
+| edge-tts（選用） | 較自然的線上語音 | `pip install edge-tts` |
+
+Rust 1.93 以上。`owncut doctor` 可檢查環境。
+
+## 建置與執行
+
+```powershell
+cargo build --release
+.\target\release\owncut.exe                         # 圖形介面
+.\target\release\owncut.exe run examples\showcase.rhai
+.\target\release\owncut.exe help                    # 命令列用法
+cargo test
+```
+
+## 功能
+
+- **多軌剪輯**：影像／音訊軌、拖曳移動、跨軌、裁切、分割、波紋刪除、吸附、軌道靜音／隱藏／鎖定、變速（聲音不變調）、復原重做
+- **關鍵影格**：位置、縮放、旋轉、透明度、音量與每個特效強度；線性、漸快、漸慢、平滑、定格、回彈、彈跳
+- **動畫**：13 種入場／出場、7 種循環
+- **特效**：亮度、對比、飽和度、色相、色溫、黑白、復古棕、負片、模糊、銳化、暗角、馬賽克、色彩分離、故障風、雜訊、鏡像、翻轉、綠幕去背
+- **標題與字幕**：大標題、副標題、下方名條、字幕、霓虹樣式；外框、陰影、底色、自訂字型、打字機動畫；SRT 匯入匯出
+- **自動字幕**：本機 whisper（base／small／large-v3-turbo），中文可轉台灣繁體
+- **人聲分離**：本機 MDX-Net，輸出人聲與伴奏兩條音軌
+- **背景移除**：本機 Robust Video Matting（人像）或 U²-Net（一般物體），支援影片與圖片
+- **文字轉語音**：Windows 內建語音（離線）或 edge-tts（線上）
+- **網址下載**：透過 yt-dlp，下載後自動匯入
+- **匯出**：最高 4K，H.264／H.265／AV1，支援 NVIDIA NVENC；也可擷取單一畫面
+- **腳本**：Rhai
+
+## 介面操作
+
+- 左側圖示列切換媒體庫、標題、下載、字幕、配音、腳本；右側是所選片段的屬性。
+- 預覽畫面下方有進度列、逐格與播放控制、擷取畫面、預覽畫質。
+- 時間軸的影片與圖片片段顯示素材縮圖，聲音顯示波形。
+- 圖示為 `crates/app/assets/icons` 內的 SVG。
+
+| 操作 | 方式 |
+|---|---|
+| 播放／暫停 | 空白鍵 |
+| 分割 | S |
+| 刪除／波紋刪除 | Delete／Shift+Delete |
+| 複製片段 | Ctrl+D |
+| 復原／重做 | Ctrl+Z／Ctrl+Y |
+| 逐格移動 | ← → |
+| 開啟／儲存／匯入 | Ctrl+O／Ctrl+S／Ctrl+I |
+| 時間軸縮放／平移 | Ctrl+滾輪／Shift+滾輪 |
+| 移動畫面中的片段 | 選取後在預覽畫面拖曳，滾輪縮放 |
+| 軌道改名、排序、刪除 | 在軌道名稱按右鍵 |
+
+關鍵影格：把播放點移到目標時間，按屬性旁的 ◇ 建立；之後在其他時間修改數值會自動新增關鍵影格。
+
+## 腳本 API
+
+相對路徑以腳本所在資料夾為準（介面中執行時以專案資料夾為準）。**腳本可讀寫檔案與下載，請只執行信任的腳本。**
+
+| 類別 | 函式 |
+|---|---|
+| 專案 | `new_project(w, h, fps)`、`load(path)`、`save(path)`、`background("#RRGGBB")`、`duration()`、`clips()`、`add_track("video"\|"audio", name)` |
+| 片段 | `add(path [, start [, track]])`、`add_text(text, start, dur)`、`add_title(style, text, start, dur)`、`add_color(color, start, dur)` |
+| 編輯 | `split(id, t)`、`trim(id, start, end)`、`move_to(id, track, start)`、`remove(id)`、`ripple_delete(id)` |
+| 屬性 | `set(id, prop, value)`、`keyframe(id, prop, t, v [, easing])` |
+| 外觀 | `effect(id, name [, amount])`、`animate_in/animate_out(id, name, secs)`、`animate_loop(id, name, period)` |
+| AI | `auto_subtitle(id [, lang [, model]])`、`separate_vocals(id)`、`remove_background(id [, "person"\|"general"])`、`tts(text [, voice], start)`、`voices()` |
+| 字幕 | `import_srt(path)`、`export_srt(path)` |
+| 輸出入 | `download(url [, max_height])`、`export_video(path [, preset [, codec]])`、`snapshot(t, path)` |
+
+- `style`：`title`、`subtitle`、`lower_third`、`caption`、`neon`
+- `prop`：`x y scale rotation opacity volume start duration speed source_in fade_in fade_out muted name`；文字片段另有 `text size color outline outline_color background bold shadow font`。特效名稱也可用於 `keyframe`（需先 `effect`）
+- 動畫：`none fade slide_left slide_right slide_up slide_down zoom_in zoom_out spin pop bounce wipe blur typewriter`
+- 循環：`none pulse shake float spin swing blink jump`
+- 特效：`brightness contrast saturation hue temperature grayscale sepia invert blur sharpen vignette pixelate rgb_split glitch noise mirror flip chroma_key`
+- 緩動：`linear ease_in ease_out ease_in_out hold back bounce`
+- 匯出預設：`4k 1440p 1080p 720p 480p`；編碼：`h264 h265 av1`
+- `keyframe` 的時間是相對於片段開頭的秒數；`x`、`y` 以畫布寬高為 1，原點在中心
+
+## 模型與資料
+
+模型在第一次使用該功能時下載到 `%LOCALAPPDATA%\OwnCut\models`（可用 `OWNCUT_DATA` 改位置），AI 運算都在本機。產生的配音、分離音軌與遮罩放在 `generated` 資料夾；專案檔以絕對路徑引用它們，清除該資料夾會使舊專案缺素材。下載的影片預設存在「影片\OwnCut」。
+
+工具路徑可用環境變數指定，例如 `OWNCUT_FFMPEG`、`OWNCUT_YT_DLP`。
+
+## 目前限制
+
+- 合成在 CPU 上執行。測試機（i5-13400F + RTX 5060 Ti）多圖層 4K 匯出約 12 fps，較簡單的畫面約 21 fps。
+- 沒有獨立的轉場物件；用上下兩軌重疊加入場／出場動畫達成。
+- 關鍵影格沒有曲線編輯器，也不能在時間軸上拖曳。
+- 預覽往回拖曳時需要重啟解碼器，長片段會有短暫延遲。
+- 下載的模型只檢查檔案長度，沒有比對雜湊值。
+- 只在 Windows 上測試過。
+
+## 結構
+
+```
+crates/core   專案模型、合成、混音、匯出、AI、下載、腳本（不相依 GUI）
+crates/app    egui 介面與命令列
+```
+
+## 第三方授權
+
+本專案程式碼為 MIT。執行時使用的外部元件各有授權，散布或商用前請自行確認：FFmpeg（所用建置為 GPL）、yt-dlp、ONNX Runtime、Whisper 模型、Robust Video Matting（GPL-3.0）、U²-Net、UVR MDX-Net 模型、Microsoft 語音服務。
+
+下載網路影片時，請只下載您擁有權利或獲授權使用的內容，並遵守來源網站的服務條款。

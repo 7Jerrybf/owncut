@@ -1,0 +1,637 @@
+//! 圖形介面主程式：版面、快捷鍵、復原重做、背景工作。
+
+mod chrome;
+mod icons;
+mod inspector;
+mod jobs;
+mod panels;
+mod player;
+mod preview;
+mod theme;
+mod thumbs;
+mod timeline;
+mod transport;
+#[cfg(test)]
+mod tests;
+
+use anyhow::{Context, Result, anyhow};
+use eframe::egui::{self, Key, Modifiers};
+use jobs::Jobs;
+use owncut_core::ai::matting::{self, MatteModel};
+use owncut_core::ai::{separate, subtitles};
+use owncut_core::audio::AudioCache;
+use owncut_core::export::{self, ExportSettings};
+use owncut_core::{Clip, Project, download, ops, script, tts};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const JOB_EXPORT: &str = "匯出影片";
+const JOB_DOWNLOAD: &str = "下載素材";
+const JOB_SUBTITLE: &str = "自動字幕";
+const JOB_SEPARATE: &str = "人聲分離";
+const JOB_MATTE: &str = "背景移除";
+const JOB_TTS: &str = "文字轉語音";
+const JOB_SCRIPT: &str = "執行腳本";
+const HISTORY_LIMIT: usize = 200;
+
+pub struct App {
+    project: Project,
+    /// 提供給背景執行緒的唯讀快照。
+    shared: Arc<Project>,
+    /// 最近一次寫入復原紀錄的狀態。
+    committed: Project,
+    saved: Project,
+    undo: Vec<Project>,
+    redo: Vec<Project>,
+    path: Option<PathBuf>,
+    selected: Option<u64>,
+    playhead: f64,
+    player: Option<player::Player>,
+    audio: AudioCache,
+    preview: preview::Preview,
+    preview_quality: u32,
+    thumbs: thumbs::Thumbs,
+    view: timeline::View,
+    panels: panels::Panels,
+    jobs: Jobs,
+    message: Option<(String, bool)>,
+    allow_close: bool,
+}
+
+pub fn run(open: Option<PathBuf>) -> Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([1120.0, 720.0])
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "OwnCut",
+        options,
+        Box::new(move |cc| {
+            install_fonts(&cc.egui_ctx);
+            egui_extras::install_image_loaders(&cc.egui_ctx);
+            theme::apply(&cc.egui_ctx);
+            let mut app = App::new(cc.egui_ctx.clone());
+            if let Some(p) = open {
+                app.load(&p);
+            }
+            Ok(Box::new(app))
+        }),
+    )
+    .map_err(|e| anyhow!("無法啟動介面：{e}"))
+}
+
+/// egui 內建字型沒有中文，加入系統中文字型。
+fn install_fonts(ctx: &egui::Context) {
+    let Some(bytes) = owncut_core::text::system_fonts().first().and_then(|p| std::fs::read(p).ok()) else {
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert("cjk".into(), Arc::new(egui::FontData::from_owned(bytes)));
+    for family in fonts.families.values_mut() {
+        // 放在預設英文字型之後作為備援。
+        family.insert(1.min(family.len()), "cjk".into());
+    }
+    ctx.set_fonts(fonts);
+}
+
+impl App {
+    fn new(ctx: egui::Context) -> Self {
+        let project = Project::default();
+        let audio = AudioCache::default();
+        Self {
+            shared: Arc::new(project.clone()),
+            committed: project.clone(),
+            saved: project.clone(),
+            project,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            path: None,
+            selected: None,
+            playhead: 0.0,
+            player: None,
+            thumbs: thumbs::Thumbs::new(ctx.clone(), audio.clone()),
+            audio,
+            preview: preview::Preview::new(ctx),
+            preview_quality: 540,
+            view: Default::default(),
+            panels: Default::default(),
+            jobs: Default::default(),
+            message: None,
+            allow_close: false,
+        }
+    }
+
+    fn status(&mut self, text: impl Into<String>) {
+        self.message = Some((text.into(), false));
+    }
+
+    fn error(&mut self, text: impl Into<String>) {
+        self.message = Some((text.into(), true));
+    }
+
+    fn dirty(&self) -> bool {
+        self.project != self.saved
+    }
+
+    fn seek(&mut self, t: f64) {
+        self.playhead = t.max(0.0);
+        if self.player.is_some() {
+            self.player = Some(player::Player::new(self.shared.clone(), self.audio.clone(), self.playhead));
+        }
+    }
+
+    fn toggle_play(&mut self) {
+        if self.player.take().is_some() {
+            return;
+        }
+        if self.playhead >= self.project.duration() - 0.01 {
+            self.playhead = 0.0;
+        }
+        if self.project.duration() > 0.0 {
+            self.player = Some(player::Player::new(self.shared.clone(), self.audio.clone(), self.playhead));
+        }
+    }
+
+    /// 逐格移動並對齊影格邊界。
+    fn step(&mut self, delta: f64) {
+        let frame = 1.0 / self.project.fps;
+        self.seek((((self.playhead + delta) / frame).round()) * frame);
+    }
+
+    fn snapshot_dialog(&mut self, ctx: &egui::Context) {
+        let Some(path) = rfd::FileDialog::new().add_filter("PNG", &["png"]).set_file_name("frame.png").save_file() else {
+            return;
+        };
+        let (project, t) = (self.project.clone(), self.playhead);
+        self.jobs.spawn(ctx, "擷取畫面", move |_| {
+            export::snapshot(&project, t, project.width, project.height, &path)?;
+            Ok(Box::new(move |_: &mut Project| Ok(format!("已儲存 {}", path.display()))))
+        });
+    }
+
+    fn split_selected(&mut self) {
+        let Some(id) = self.selected.filter(|&id| self.editable(id)) else { return };
+        match self.project.split_clip(id, self.playhead) {
+            Ok(right) => self.selected = Some(right),
+            Err(e) => self.error(e.to_string()),
+        }
+    }
+
+    fn editable(&self, id: u64) -> bool {
+        self.project.find(id).is_some_and(|(t, _)| !self.project.tracks[t].locked)
+    }
+
+    fn delete_selected(&mut self, ripple: bool) {
+        let Some(id) = self.selected.filter(|&id| self.editable(id)) else { return };
+        if ripple {
+            self.project.ripple_delete(id);
+        } else {
+            self.project.remove_clip(id);
+        }
+        self.selected = None;
+    }
+
+    fn duplicate_selected(&mut self) {
+        let Some(clip) = self.selected.and_then(|id| self.project.clip(id)).cloned() else { return };
+        let mut copy = clip.clone();
+        copy.start = clip.end();
+        self.selected = Some(self.project.add_clip(copy));
+    }
+
+    fn remember_media(&mut self, path: &Path) {
+        if !self.panels.media.iter().any(|p| p == path) {
+            self.panels.media.push(path.to_path_buf());
+        }
+    }
+
+    fn add_to_timeline(&mut self, path: &Path) {
+        match ops::import(&mut self.project, path, self.playhead) {
+            Ok(id) => {
+                self.selected = Some(id);
+                self.remember_media(path);
+                self.warm_audio(id);
+            }
+            Err(e) => self.error(format!("無法加入素材：{e:#}")),
+        }
+    }
+
+    /// 先在背景解碼聲音，按播放時就不會缺音。
+    fn warm_audio(&self, id: u64) {
+        if let Some(c) = self.project.clip(id).filter(|c| c.content.has_audio()) {
+            if let Some(p) = c.content.path() {
+                self.audio.try_get(p, c.speed);
+            }
+        }
+    }
+
+    fn import_dialog(&mut self) {
+        let files = rfd::FileDialog::new()
+            .add_filter("媒體", &["mp4", "mov", "mkv", "webm", "avi", "m4v", "gif", "mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "png", "jpg", "jpeg", "webp", "bmp"])
+            .add_filter("所有檔案", &["*"])
+            .pick_files();
+        for f in files.into_iter().flatten() {
+            self.add_to_timeline(&f);
+        }
+    }
+
+    fn reset_to(&mut self, project: Project, path: Option<PathBuf>) {
+        // 背景工作的片段編號屬於舊專案，必須取消。
+        self.jobs.cancel_all();
+        self.player = None;
+        self.committed = project.clone();
+        self.saved = project.clone();
+        self.project = project;
+        self.undo.clear();
+        self.redo.clear();
+        self.path = path;
+        self.selected = None;
+        self.playhead = 0.0;
+        self.view = Default::default();
+    }
+
+    fn confirm_discard(&self) -> bool {
+        !self.dirty()
+            || rfd::MessageDialog::new()
+                .set_title("尚未儲存")
+                .set_description("目前的變更尚未儲存，確定要放棄嗎？")
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show()
+                == rfd::MessageDialogResult::Yes
+    }
+
+    fn load(&mut self, path: &Path) {
+        match Project::load(path) {
+            Ok(p) => {
+                let media: Vec<PathBuf> = p.clips().filter_map(|c| c.content.path().map(Path::to_path_buf)).collect();
+                self.reset_to(p, Some(path.to_path_buf()));
+                self.panels.media.clear();
+                for m in media {
+                    self.remember_media(&m);
+                }
+                self.status(format!("已開啟 {}", path.display()));
+            }
+            Err(e) => self.error(format!("{e:#}")),
+        }
+    }
+
+    fn open_dialog(&mut self) {
+        if !self.confirm_discard() {
+            return;
+        }
+        if let Some(p) = rfd::FileDialog::new().add_filter("OwnCut 專案", &["json"]).pick_file() {
+            self.load(&p);
+        }
+    }
+
+    fn save(&mut self, choose: bool) {
+        let path = self.path.clone().filter(|_| !choose).or_else(|| {
+            rfd::FileDialog::new()
+                .add_filter("OwnCut 專案", &["json"])
+                .set_file_name(format!("{}.json", self.project.name))
+                .save_file()
+        });
+        let Some(path) = path else { return };
+        match self.project.save(&path) {
+            Ok(()) => {
+                self.saved = self.project.clone();
+                self.status(format!("已儲存 {}", path.display()));
+                self.path = Some(path);
+            }
+            Err(e) => self.error(format!("{e:#}")),
+        }
+    }
+
+    fn undo(&mut self) {
+        if let Some(p) = self.undo.pop() {
+            self.redo.push(std::mem::replace(&mut self.committed, p.clone()));
+            self.project = p;
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(p) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.committed, p.clone()));
+            self.project = p;
+        }
+    }
+
+    // ───── 背景工作 ─────
+
+    fn media_clip(&self, id: u64) -> Result<(Clip, PathBuf)> {
+        let clip = self.project.clip(id).context("找不到片段")?.clone();
+        let path = clip.content.path().context("這個片段沒有素材檔案")?.to_path_buf();
+        Ok((clip, path))
+    }
+
+    fn start_export(&mut self, ctx: &egui::Context, settings: ExportSettings) {
+        let project = self.project.clone();
+        self.jobs.spawn(ctx, JOB_EXPORT, move |task| {
+            export::export(&project, &settings, task)?;
+            Ok(Box::new(move |_: &mut Project| Ok(format!("已匯出 {}", settings.output.display()))))
+        });
+    }
+
+    fn start_download(&mut self, ctx: &egui::Context) {
+        let url = self.panels.url.clone();
+        let dir = self.panels.download_dir.clone();
+        let options = self.panels.download_options.clone();
+        let start = self.playhead;
+        self.jobs.spawn(ctx, JOB_DOWNLOAD, move |task| {
+            let file = download::download(&url, &dir, &options, task)?;
+            let clip = ops::clip_from_file(&file, start)?;
+            Ok(Box::new(move |p: &mut Project| {
+                p.add_clip(clip);
+                Ok(format!("已下載並匯入 {}", file.display()))
+            }))
+        });
+    }
+
+    fn start_subtitles(&mut self, ctx: &egui::Context, id: u64) {
+        let (clip, path) = match self.media_clip(id) {
+            Ok(v) => v,
+            Err(e) => return self.error(e.to_string()),
+        };
+        let options = self.panels.subtitle.clone();
+        self.jobs.spawn(ctx, JOB_SUBTITLE, move |task| {
+            let used = clip.duration * clip.speed;
+            let segments = subtitles::transcribe(&path, clip.source_in, used, &options, task)?;
+            Ok(Box::new(move |p: &mut Project| {
+                // 依片段目前位置對齊；期間若被裁切，超出部分自動略過。
+                let now = p.clip(id).context("原片段已被刪除")?;
+                let origin = now.start - (now.source_in - clip.source_in) / now.speed;
+                let (start, end, speed) = (now.start, now.end(), now.speed);
+                let visible: Vec<_> = segments
+                    .into_iter()
+                    .filter(|s| origin + s.end / speed > start && origin + s.start / speed < end)
+                    .map(|mut s| {
+                        s.start = s.start.max((start - origin) * speed);
+                        s
+                    })
+                    .collect();
+                let n = ops::add_subtitles(p, &visible, origin, speed, end).len();
+                Ok(if n == 0 { "沒有辨識到語音".into() } else { format!("已加入 {n} 段字幕") })
+            }))
+        });
+    }
+
+    fn start_separate(&mut self, ctx: &egui::Context, id: u64) {
+        let (_, path) = match self.media_clip(id) {
+            Ok(v) => v,
+            Err(e) => return self.error(e.to_string()),
+        };
+        let gpu = self.panels.use_gpu;
+        self.jobs.spawn(ctx, JOB_SEPARATE, move |task| {
+            let stems = separate::separate(&path, gpu, task)?;
+            Ok(Box::new(move |p: &mut Project| {
+                ops::apply_stems(p, id, &stems)?;
+                Ok("已分離成人聲與伴奏兩條音軌，原片段已靜音".into())
+            }))
+        });
+    }
+
+    fn start_matte(&mut self, ctx: &egui::Context, id: u64, kind: MatteModel) {
+        let (clip, path) = match self.media_clip(id) {
+            Ok(v) => v,
+            Err(e) => return self.error(e.to_string()),
+        };
+        let gpu = self.panels.use_gpu;
+        self.jobs.spawn(ctx, JOB_MATTE, move |task| {
+            let used = clip.duration * clip.speed;
+            let matte = matting::remove_background(&path, clip.source_in, used, kind, gpu, task)?;
+            Ok(Box::new(move |p: &mut Project| {
+                p.clip_mut(id).context("原片段已被刪除")?.matte = Some(matte);
+                Ok("背景移除完成，把其他素材放在下層軌道即可換背景".into())
+            }))
+        });
+    }
+
+    fn start_tts(&mut self, ctx: &egui::Context) {
+        let (text, voice, rate) = (self.panels.tts_text.clone(), self.panels.tts_voice.clone(), self.panels.tts_rate);
+        let start = self.playhead;
+        self.jobs.spawn(ctx, JOB_TTS, move |task| {
+            let file = tts::synthesize(&text, &voice, rate, task)?;
+            let mut clip = ops::clip_from_file(&file, start)?;
+            clip.name = format!("配音｜{}", text.chars().take(12).collect::<String>());
+            Ok(Box::new(move |p: &mut Project| {
+                p.add_clip(clip);
+                Ok("已加入配音".into())
+            }))
+        });
+    }
+
+    fn start_script(&mut self, ctx: &egui::Context) {
+        let source = self.panels.script.clone();
+        let original = self.project.clone();
+        let base = self
+            .path
+            .as_ref()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(download::default_dir);
+        let log = self.panels.script_log.clone();
+        log.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let repaint = ctx.clone();
+        self.jobs.spawn(ctx, JOB_SCRIPT, move |task| {
+            std::fs::create_dir_all(&base)?;
+            let result = script::run(&source, original.clone(), &base, task, move |line| {
+                let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
+                if log.len() >= 500 {
+                    log.remove(0);
+                }
+                log.push(line.to_string());
+                repaint.request_repaint();
+            })?;
+            Ok(Box::new(move |p: &mut Project| {
+                if *p != original {
+                    anyhow::bail!("腳本執行期間專案已被修改，為避免覆蓋，結果未套用");
+                }
+                *p = result;
+                Ok("腳本執行完成".into())
+            }))
+        });
+    }
+
+    fn apply_finished_jobs(&mut self) {
+        for (name, result) in self.jobs.finished() {
+            match result.and_then(|apply| apply(&mut self.project)) {
+                Ok(message) => {
+                    let media: Vec<PathBuf> =
+                        self.project.clips().filter_map(|c| c.content.path().map(Path::to_path_buf)).collect();
+                    for m in media {
+                        self.remember_media(&m);
+                    }
+                    self.status(message);
+                }
+                Err(e) => self.error(format!("{name}失敗：{e:#}")),
+            }
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let pressed = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::S) {
+            self.save(true);
+        } else if pressed(Modifiers::COMMAND, Key::S) {
+            self.save(false);
+        }
+        if pressed(Modifiers::COMMAND, Key::O) {
+            self.open_dialog();
+        }
+        if pressed(Modifiers::COMMAND, Key::I) {
+            self.import_dialog();
+        }
+        // 打字時其餘快捷鍵讓給文字框。
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || pressed(Modifiers::COMMAND, Key::Y) {
+            self.redo();
+        } else if pressed(Modifiers::COMMAND, Key::Z) {
+            self.undo();
+        }
+        if pressed(Modifiers::COMMAND, Key::D) {
+            self.duplicate_selected();
+        }
+        if pressed(Modifiers::NONE, Key::Space) {
+            self.toggle_play();
+        }
+        if pressed(Modifiers::NONE, Key::S) {
+            self.split_selected();
+        }
+        if pressed(Modifiers::SHIFT, Key::Delete) {
+            self.delete_selected(true);
+        } else if pressed(Modifiers::NONE, Key::Delete) {
+            self.delete_selected(false);
+        }
+        let frame = 1.0 / self.project.fps;
+        if pressed(Modifiers::NONE, Key::ArrowLeft) {
+            self.step(-frame);
+        }
+        if pressed(Modifiers::NONE, Key::ArrowRight) {
+            self.step(frame);
+        }
+        if pressed(Modifiers::NONE, Key::Home) {
+            self.seek(0.0);
+        }
+        if pressed(Modifiers::NONE, Key::End) {
+            self.seek(self.project.duration());
+        }
+    }
+}
+
+impl App {
+    fn layout(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("menu")
+            .exact_size(56.0)
+            .frame(theme::panel(theme::PANEL, 10))
+            .show(ui, |ui| chrome::top_bar(self, ui));
+        egui::Panel::bottom("status").frame(theme::panel(theme::BG, 6)).show(ui, |ui| chrome::status_bar(self, ui));
+        // 各面板大小跟著視窗調整，保留足夠的預覽空間。
+        let window = ui.ctx().content_rect().size();
+        let (width, height) = (window.x, window.y);
+        let timeline_max = (height - 430.0).max(240.0);
+        egui::Panel::bottom("timeline")
+            .resizable(true)
+            .default_size((height * 0.43).min(timeline_max))
+            .size_range(220.0..=timeline_max)
+            .frame(theme::panel(theme::PANEL, 10))
+            .show(ui, |ui| timeline::show(self, ui));
+        egui::Panel::left("rail")
+            .resizable(false)
+            .exact_size(chrome::RAIL_W)
+            .frame(theme::panel(theme::BG, 6))
+            .show(ui, |ui| chrome::rail(self, ui));
+        egui::Panel::left("tools")
+            .resizable(true)
+            .default_size((width * 0.21).clamp(260.0, 320.0))
+            .size_range(260.0..=(width * 0.28).max(260.0))
+            .frame(theme::panel(theme::PANEL, 14))
+            .show(ui, |ui| panels::show(self, ui));
+        egui::Panel::right("inspector")
+            .resizable(true)
+            .default_size((width * 0.24).clamp(310.0, 360.0))
+            .size_range(310.0..=(width * 0.29).max(310.0))
+            .frame(theme::panel(theme::PANEL, 12))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("inspector_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| inspector::show(self, ui));
+            });
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| transport::show(self, ui));
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.apply_finished_jobs();
+        self.shortcuts(&ctx);
+
+        let dropped: Vec<PathBuf> =
+            ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        for f in dropped {
+            if f.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+                if self.confirm_discard() {
+                    self.load(&f);
+                }
+            } else {
+                self.add_to_timeline(&f);
+            }
+        }
+
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            if self.confirm_discard() {
+                self.allow_close = true;
+                self.jobs.cancel_all();
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+        }
+
+        if let Some(player) = &self.player {
+            self.playhead = player.position();
+            if self.playhead >= self.project.duration() {
+                self.playhead = self.project.duration();
+                self.player = None;
+            }
+            ctx.request_repaint();
+        }
+
+        self.thumbs.update();
+        self.layout(ui);
+        panels::export_window(self, &ctx);
+
+        // 專案有變動時更新快照。
+        if *self.shared != self.project {
+            self.shared = Arc::new(self.project.clone());
+            if let Some(p) = &self.player {
+                p.set_project(self.shared.clone());
+            }
+        }
+        // 拖曳或打字結束後才記一步復原。
+        let busy = ctx.input(|i| i.pointer.any_down()) || ctx.text_edit_focused();
+        if !busy && self.project != self.committed {
+            self.undo.push(std::mem::replace(&mut self.committed, self.project.clone()));
+            if self.undo.len() > HISTORY_LIMIT {
+                self.undo.remove(0);
+            }
+            self.redo.clear();
+        }
+        self.preview.update(&ctx, &self.shared, self.playhead, self.preview_quality);
+
+        let title = format!(
+            "{}{} - OwnCut",
+            if self.dirty() { "● " } else { "" },
+            self.path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map_or_else(|| self.project.name.clone(), |n| n.to_string_lossy().into_owned())
+        );
+        if ctx.input(|i| i.viewport().title.as_deref() != Some(title.as_str())) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+    }
+}

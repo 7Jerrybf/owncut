@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rayon = "1"
+ab_glyph = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+rhai = { version = "1", features = ["sync"] }
+rustfft = "6"
+ort = { version = "2.0.0-rc.15", features = ["directml"] }
+zhconv = "0.4"
+ureq = "3"
+dirs = "6"
+eframe = "0.37"
+egui = "0.37"
+egui_extras = { version = "0.37", default-features = false, features = ["svg"] }
+rfd = "0.18"
+cpal = "0.18"
+
+# 影像合成在未最佳化時慢上數十倍，因此開發版也開啟最佳化。
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.owncut-core]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 4

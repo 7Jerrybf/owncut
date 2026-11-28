@@ -1,0 +1,587 @@
+//! 多軌時間軸：素材縮圖、波形、拖曳與裁切。
+
+use super::icons::{self, Icon};
+use super::theme;
+use super::thumbs::{PEAKS_PER_SECOND, Thumbs};
+use super::App;
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+use owncut_core::{Clip, Content, Project, TrackKind};
+
+pub const HEADER_W: f32 = 176.0;
+pub const VIDEO_ROW_H: f32 = 64.0;
+pub const AUDIO_ROW_H: f32 = 56.0;
+pub const ROW_GAP: f32 = 4.0;
+const RULER_H: f32 = 28.0;
+/// 片段上方名稱列高度。
+const LABEL_H: f32 = 20.0;
+const EDGE: f32 = 9.0;
+/// 吸附距離（像素）。
+const SNAP: f32 = 8.0;
+const THUMB_H: u32 = 90;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum DragMode {
+    Move,
+    TrimStart,
+    TrimEnd,
+}
+
+#[derive(Clone, Copy)]
+pub struct Drag {
+    pub id: u64,
+    pub mode: DragMode,
+    /// 拖曳起點與片段開頭的時間差。
+    pub grab: f64,
+}
+
+pub struct View {
+    pub pixels_per_second: f32,
+    pub scroll: f64,
+    pub snap: bool,
+    pub drag: Option<Drag>,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self { pixels_per_second: 60.0, scroll: 0.0, snap: true, drag: None }
+    }
+}
+
+pub fn clip_icon(content: &Content, subtitle: bool) -> Icon {
+    match content {
+        _ if subtitle => Icon::Captions,
+        Content::Video { .. } => Icon::Film,
+        Content::Image { .. } => Icon::Image,
+        Content::Audio { .. } => Icon::Music,
+        Content::Text(_) => Icon::Type,
+        Content::Solid { .. } => Icon::Square,
+    }
+}
+
+fn clip_color(content: &Content, subtitle: bool) -> Color32 {
+    match content {
+        _ if subtitle => Color32::from_rgb(150, 108, 24),
+        Content::Video { .. } => Color32::from_rgb(42, 92, 160),
+        Content::Image { .. } => Color32::from_rgb(34, 124, 116),
+        Content::Audio { .. } => Color32::from_rgb(40, 104, 74),
+        Content::Text(_) => Color32::from_rgb(140, 66, 140),
+        Content::Solid { .. } => Color32::from_rgb(92, 96, 112),
+    }
+}
+
+/// 找最近的吸附點。
+fn snap_time(project: &Project, t: f64, ignore: u64, playhead: f64, tolerance: f64) -> Option<f64> {
+    project
+        .clips()
+        .filter(|c| c.id != ignore)
+        .flat_map(|c| [c.start, c.end()])
+        .chain([0.0, playhead])
+        .map(|p| (p, (p - t).abs()))
+        .filter(|(_, d)| *d <= tolerance)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(p, _)| p)
+}
+
+fn tick_step(pps: f32) -> f64 {
+    [0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0]
+        .into_iter()
+        .find(|s| *s as f32 * pps >= 90.0)
+        .unwrap_or(1800.0)
+}
+
+pub fn format_time(t: f64) -> String {
+    let t = t.max(0.0);
+    format!("{:02}:{:05.2}", (t / 60.0) as u64, t % 60.0)
+}
+
+/// 縮圖取樣時間的間距：取 2 的次方，縮放時間軸時可沿用已解碼的圖。
+fn thumbnail_step(seconds_per_tile: f64) -> f64 {
+    2f64.powi(seconds_per_tile.max(0.05).log2().floor() as i32)
+}
+
+/// 在片段內容區鋪滿素材縮圖。
+fn draw_thumbnails(painter: &egui::Painter, thumbs: &mut Thumbs, clip: &Clip, area: Rect, left: f32, pps: f32) {
+    let (path, sw, sh, duration) = match &clip.content {
+        Content::Video { path, width, height, source_duration, .. } => (path, *width, *height, Some(*source_duration)),
+        Content::Image { path, width, height } => (path, *width, *height, None),
+        _ => return,
+    };
+    let aspect = (sw.max(1) as f32 / sh.max(1) as f32).clamp(0.4, 2.8);
+    let thumb_w = ((THUMB_H as f32 * aspect / 2.0).round() as u32 * 2).max(2);
+    let tile_w = area.height() * thumb_w as f32 / THUMB_H as f32;
+    let visible = area.intersect(painter.clip_rect());
+    if !visible.is_positive() || tile_w < 1.0 {
+        return;
+    }
+    let painter = painter.with_clip_rect(visible);
+    let step = thumbnail_step((tile_w / pps) as f64 * clip.speed);
+    let first = ((visible.left() - left) / tile_w).floor().max(0.0) as usize;
+    let last = ((visible.right() - left) / tile_w).ceil().max(0.0) as usize;
+    for i in first..last {
+        let x = left + i as f32 * tile_w;
+        let time = match duration {
+            Some(d) => {
+                // 取格子中央對應的素材時間。
+                let center = clip.source_in + ((i as f32 + 0.5) * tile_w / pps) as f64 * clip.speed;
+                ((center / step).floor() * step).clamp(0.0, (d - 0.1).max(0.0))
+            }
+            None => 0.0,
+        };
+        if let Some(texture) = thumbs.get(path, time, thumb_w, THUMB_H) {
+            let tile = Rect::from_min_size(pos2(x, area.top()), vec2(tile_w, area.height()));
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            painter.image(texture, tile, uv, Color32::WHITE);
+        }
+    }
+}
+
+fn draw_waveform(painter: &egui::Painter, thumbs: &mut Thumbs, clip: &Clip, area: Rect, left: f32, pps: f32, color: Color32) {
+    let Some(path) = clip.content.path() else { return };
+    let visible = area.intersect(painter.clip_rect());
+    if !visible.is_positive() {
+        return;
+    }
+    let Some(peaks) = thumbs.waveform(path, clip.speed) else { return };
+    let volume = clip.volume.value.clamp(0.0, 4.0) as f32;
+    // 波形資料已套用變速。
+    let origin = clip.source_in / clip.speed;
+    let index = |x: f32| ((origin + ((x - left) / pps) as f64) * PEAKS_PER_SECOND as f64).max(0.0) as usize;
+    let mut x = visible.left().floor();
+    while x < visible.right() {
+        let (a, b) = (index(x), index(x + 2.0));
+        let peak = peaks.get(a..b.max(a + 1).min(peaks.len())).into_iter().flatten().copied().fold(0.0, f32::max);
+        let h = (peak * volume).min(1.0) * area.height() * 0.92;
+        if h >= 0.5 {
+            let bar = Rect::from_min_max(pos2(x, area.bottom() - h), pos2(x + 1.4, area.bottom()));
+            painter.with_clip_rect(visible).rect_filled(bar, 0.0, color);
+        }
+        x += 2.0;
+    }
+}
+
+fn draw_clip(painter: &egui::Painter, thumbs: &mut Thumbs, clip: &Clip, rect: Rect, lane: Rect, pps: f32, selected: bool, dimmed: bool) {
+    let color = clip_color(&clip.content, clip.is_subtitle);
+    painter.rect_filled(rect, 6.0, color);
+    let body = Rect::from_min_max(pos2(rect.left(), rect.top() + LABEL_H), rect.max).shrink2(vec2(1.5, 0.0));
+    let body = body.translate(vec2(0.0, -1.5));
+    match &clip.content {
+        Content::Video { has_audio, .. } => {
+            draw_thumbnails(painter, thumbs, clip, body, rect.left(), pps);
+            if *has_audio && !clip.muted {
+                let strip = Rect::from_min_max(pos2(body.left(), body.bottom() - 16.0), body.max);
+                painter.rect_filled(strip.intersect(painter.clip_rect()), 0.0, Color32::from_black_alpha(140));
+                draw_waveform(painter, thumbs, clip, strip, rect.left(), pps, Color32::from_rgb(150, 205, 255));
+            }
+        }
+        Content::Image { .. } => draw_thumbnails(painter, thumbs, clip, body, rect.left(), pps),
+        Content::Audio { .. } => {
+            draw_waveform(painter, thumbs, clip, body, rect.left(), pps, Color32::from_rgb(160, 240, 190));
+        }
+        Content::Text(t) => {
+            let line = t.text.replace('\n', " ");
+            painter.with_clip_rect(body.intersect(painter.clip_rect())).text(
+                pos2(body.left().max(lane.left()) + 8.0, body.center().y),
+                Align2::LEFT_CENTER,
+                line,
+                FontId::proportional(17.0),
+                Color32::from_white_alpha(215),
+            );
+        }
+        Content::Solid { color } => {
+            let [r, g, b, a] = *color;
+            painter.rect_filled(body.shrink(4.0), 4.0, Color32::from_rgba_unmultiplied(r, g, b, a));
+        }
+    }
+
+    // 名稱列：片段左緣捲出畫面時文字仍貼齊可見範圍。
+    let visible = rect.intersect(lane);
+    let label = painter.with_clip_rect(visible.intersect(painter.clip_rect()));
+    let icon_rect = Rect::from_min_size(pos2(visible.left() + 6.0, rect.top() + 3.0), vec2(14.0, 14.0));
+    let ui_icon = icons::image(clip_icon(&clip.content, clip.is_subtitle), 14.0).tint(Color32::WHITE);
+    if icon_rect.right() < visible.right() {
+        // 使用同一個裁切範圍繪製圖示。
+        if let Ok(egui::load::TexturePoll::Ready { texture }) = ui_icon.load_for_size(label.ctx(), icon_rect.size()) {
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            label.image(texture.id, icon_rect, uv, Color32::WHITE);
+        }
+    }
+    label.text(
+        pos2(icon_rect.right() + 5.0, rect.top() + LABEL_H / 2.0 + 0.5),
+        Align2::LEFT_CENTER,
+        // 文字片段的內容已顯示在下方，名稱列只標類型。
+        match &clip.content {
+            Content::Text(_) if clip.is_subtitle => "字幕",
+            Content::Text(_) => "文字",
+            _ => &clip.name,
+        },
+        FontId::proportional(13.5),
+        Color32::WHITE,
+    );
+
+    // 入場／出場動畫範圍。
+    let x_of = |t: f64| rect.left() + ((t - clip.start) * pps as f64) as f32;
+    for (active, from, to) in [
+        (clip.animations.enter != Default::default(), clip.start, clip.start + clip.animations.enter_duration),
+        (clip.animations.exit != Default::default(), clip.end() - clip.animations.exit_duration, clip.end()),
+    ] {
+        if active {
+            let bar = Rect::from_min_max(
+                pos2(x_of(from.max(clip.start)), rect.bottom() - 4.0),
+                pos2(x_of(to.min(clip.end())), rect.bottom() - 1.0),
+            );
+            painter.rect_filled(bar, 1.0, theme::WARNING);
+        }
+    }
+
+    if dimmed {
+        painter.rect_filled(rect, 6.0, Color32::from_black_alpha(150));
+    }
+    let stroke = if selected { Stroke::new(2.5, Color32::WHITE) } else { Stroke::new(1.0, Color32::from_black_alpha(160)) };
+    painter.rect_stroke(rect, 6.0, stroke, StrokeKind::Inside);
+    if selected {
+        // 左右裁切把手。
+        for x in [rect.left() + 2.0, rect.right() - 7.0] {
+            let handle = Rect::from_min_size(pos2(x, rect.center().y - 12.0), vec2(5.0, 24.0));
+            painter.rect_filled(handle, 2.0, Color32::WHITE);
+        }
+        let t = &clip.transform;
+        let animated = [&t.x, &t.y, &t.scale, &t.rotation, &t.opacity, &clip.volume]
+            .into_iter()
+            .chain(clip.effects.iter().map(|e| &e.amount));
+        for k in animated.flat_map(|a| a.keys.iter()) {
+            let c = pos2(x_of(clip.start + k.t), rect.top() + LABEL_H + 7.0);
+            painter.add(egui::Shape::convex_polygon(
+                vec![c + vec2(0.0, -5.5), c + vec2(5.5, 0.0), c + vec2(0.0, 5.5), c + vec2(-5.5, 0.0)],
+                theme::WARNING,
+                Stroke::new(1.0, Color32::BLACK),
+            ));
+        }
+    }
+}
+
+fn toolbar(app: &mut App, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        let playing = app.player.is_some();
+        if ui.add(icons::button(if playing { Icon::Pause } else { Icon::Play })).on_hover_text("播放／暫停（空白鍵）").clicked() {
+            app.toggle_play();
+        }
+        ui.separator();
+        let selected = app.selected.is_some();
+        if ui.add_enabled(selected, icons::labeled(Icon::Scissors, "分割")).on_hover_text("在播放點分割（S）").clicked() {
+            app.split_selected();
+        }
+        if ui.add_enabled(selected, icons::labeled(Icon::Trash, "刪除")).on_hover_text("Delete").clicked() {
+            app.delete_selected(false);
+        }
+        if ui.add_enabled(selected, icons::button(Icon::Ripple)).on_hover_text("波紋刪除：後方片段遞補（Shift+Delete）").clicked() {
+            app.delete_selected(true);
+        }
+        if ui.add_enabled(selected, icons::button(Icon::Copy)).on_hover_text("複製片段（Ctrl+D）").clicked() {
+            app.duplicate_selected();
+        }
+        ui.separator();
+        if ui.add(icons::button(Icon::Magnet).selected(app.view.snap)).on_hover_text("吸附開關").clicked() {
+            app.view.snap = !app.view.snap;
+        }
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(icons::labeled(Icon::Music, "＋音訊軌")).clicked() {
+                let n = app.project.tracks.len() + 1;
+                app.project.add_track(TrackKind::Audio, format!("音訊 {n}"));
+            }
+            if ui.add(icons::labeled(Icon::Film, "＋影片軌")).clicked() {
+                let n = app.project.tracks.len() + 1;
+                app.project.add_track(TrackKind::Video, format!("疊加 {n}"));
+            }
+            ui.separator();
+            if ui.add(icons::button(Icon::Fit)).on_hover_text("顯示全部內容").clicked() {
+                let width = (ui.ctx().content_rect().width() - HEADER_W - 60.0).max(100.0);
+                app.view.pixels_per_second = (width as f64 / app.project.duration().max(1.0)).clamp(4.0, 600.0) as f32;
+                app.view.scroll = 0.0;
+            }
+            if ui.add(icons::button(Icon::ZoomIn)).on_hover_text("放大（Ctrl+滾輪）").clicked() {
+                app.view.pixels_per_second = (app.view.pixels_per_second * 1.4).min(600.0);
+            }
+            ui.add(egui::Slider::new(&mut app.view.pixels_per_second, 4.0..=600.0).logarithmic(true).show_value(false));
+            if ui.add(icons::button(Icon::ZoomOut)).on_hover_text("縮小").clicked() {
+                app.view.pixels_per_second = (app.view.pixels_per_second / 1.4).max(4.0);
+            }
+        });
+    });
+}
+
+pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    toolbar(app, ui);
+    let pps = app.view.pixels_per_second;
+
+    // 尺標
+    ui.spacing_mut().item_spacing.y = ROW_GAP;
+    let (ruler, ruler_response) = ui.allocate_exact_size(vec2(ui.available_width(), RULER_H), Sense::click_and_drag());
+    let origin_x = ruler.left() + HEADER_W;
+    let lane_width = (ruler.right() - origin_x).max(1.0);
+    let scroll = app.view.scroll;
+    let x_of = move |t: f64| origin_x + ((t - scroll) * pps as f64) as f32;
+    let t_of = move |x: f32| scroll + ((x - origin_x) / pps) as f64;
+
+    if let Some(p) = ruler_response.interact_pointer_pos() {
+        if ruler_response.clicked() || ruler_response.dragged() {
+            app.seek(t_of(p.x.max(origin_x)));
+        }
+    }
+    let painter = ui.painter().with_clip_rect(Rect::from_min_max(pos2(origin_x - 8.0, ruler.top()), ruler.max));
+    painter.rect_filled(ruler, 4.0, theme::BG);
+    let step = tick_step(pps);
+    let mut tick = (scroll / step).floor() * step;
+    while x_of(tick) < ruler.right() {
+        let x = x_of(tick);
+        if x >= origin_x - 0.5 {
+            painter.line_segment([pos2(x, ruler.bottom() - 9.0), pos2(x, ruler.bottom())], Stroke::new(1.0, theme::MUTED));
+            painter.text(pos2(x + 4.0, ruler.top() + 4.0), Align2::LEFT_TOP, format_time(tick), FontId::monospace(12.5), theme::MUTED);
+        }
+        // 次刻度。
+        for i in 1..5 {
+            let x = x_of(tick + step * i as f64 / 5.0);
+            if x >= origin_x {
+                painter.line_segment([pos2(x, ruler.bottom() - 4.0), pos2(x, ruler.bottom())], Stroke::new(1.0, theme::BORDER));
+            }
+        }
+        tick += step;
+    }
+
+    let output = egui::ScrollArea::vertical().id_salt("tracks").auto_shrink([false, false]).show(ui, |ui| {
+        tracks(app, ui, origin_x, &x_of, &t_of);
+    });
+
+    // 滾輪：Ctrl 縮放、Shift 或水平滾動平移。
+    let area = Rect::from_min_max(ruler.min, pos2(ruler.right(), output.inner_rect.bottom()));
+    if ui.rect_contains_pointer(area) {
+        let (zoom, delta, pointer) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta(), i.pointer.hover_pos()));
+        if zoom != 1.0 {
+            let anchor_x = pointer.map_or(origin_x, |p| p.x.max(origin_x));
+            let anchor_t = t_of(anchor_x);
+            app.view.pixels_per_second = (pps * zoom).clamp(4.0, 600.0);
+            app.view.scroll = (anchor_t - ((anchor_x - origin_x) / app.view.pixels_per_second) as f64).max(0.0);
+        } else if delta.x != 0.0 {
+            app.view.scroll = (app.view.scroll - (delta.x / pps) as f64).max(0.0);
+        }
+    }
+    // 播放時自動翻頁。
+    if app.player.is_some() {
+        let x = x_of(app.playhead);
+        if x > origin_x + lane_width * 0.95 || x < origin_x {
+            app.view.scroll = (app.playhead - (lane_width * 0.1 / pps) as f64).max(0.0);
+        }
+    }
+
+    let x = x_of(app.playhead);
+    if x >= origin_x - 0.5 {
+        let painter = ui.painter();
+        painter.line_segment(
+            [pos2(x, ruler.top() + 8.0), pos2(x, output.inner_rect.bottom())],
+            Stroke::new(2.0, theme::PLAYHEAD),
+        );
+        painter.add(egui::Shape::convex_polygon(
+            vec![pos2(x - 7.0, ruler.top()), pos2(x + 7.0, ruler.top()), pos2(x, ruler.top() + 11.0)],
+            theme::PLAYHEAD,
+            Stroke::NONE,
+        ));
+    }
+}
+
+fn tracks(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    origin_x: f32,
+    x_of: &dyn Fn(f64) -> f32,
+    t_of: &dyn Fn(f32) -> f64,
+) {
+    let count = app.project.tracks.len();
+    ui.spacing_mut().item_spacing.y = ROW_GAP;
+    let mut rows: Vec<(usize, Rect)> = Vec::with_capacity(count);
+    let mut remove_track = None;
+    let mut swap = None;
+    let mut started: Option<(u64, DragMode, f64)> = None;
+    let pps = app.view.pixels_per_second;
+
+    // 畫面上方 = 較上層。
+    for index in (0..count).rev() {
+        let is_video = app.project.tracks[index].kind == TrackKind::Video;
+        let height = if is_video { VIDEO_ROW_H } else { AUDIO_ROW_H };
+        let (row, row_response) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+        rows.push((index, row));
+        let header = Rect::from_min_size(row.min, vec2(HEADER_W - 6.0, height));
+        let lane = Rect::from_min_max(pos2(origin_x, row.top()), row.max);
+        ui.painter().rect_filled(header, 6.0, theme::CARD);
+        ui.painter().rect_filled(lane, 4.0, theme::BG);
+
+        if row_response.clicked() {
+            app.selected = None;
+            if let Some(p) = row_response.interact_pointer_pos() {
+                if p.x >= origin_x {
+                    app.seek(t_of(p.x));
+                }
+            }
+        }
+
+        let track_id = app.project.tracks[index].id;
+        let mut head = ui.new_child(
+            egui::UiBuilder::new().id_salt(("track", track_id)).max_rect(header.shrink2(vec2(8.0, 4.0))),
+        );
+        let track = &mut app.project.tracks[index];
+        head.spacing_mut().item_spacing = vec2(4.0, 2.0);
+        head.horizontal(|ui| {
+            icons::show(ui, if is_video { Icon::Film } else { Icon::Music }, 16.0, theme::MUTED);
+            let name = ui
+                .add(egui::Label::new(egui::RichText::new(&track.name).strong()).truncate().sense(Sense::click()))
+                .on_hover_text("按右鍵可改名、排序或刪除軌道");
+            name.context_menu(|ui| {
+                ui.text_edit_singleline(&mut track.name);
+                if ui.button("上移").clicked() && index + 1 < count {
+                    swap = Some((index, index + 1));
+                    ui.close();
+                }
+                if ui.button("下移").clicked() && index > 0 {
+                    swap = Some((index, index - 1));
+                    ui.close();
+                }
+                if ui.add(icons::labeled(Icon::Trash, "刪除軌道")).clicked() {
+                    remove_track = Some(index);
+                    ui.close();
+                }
+            });
+        });
+        head.horizontal(|ui| {
+            let toggle = |ui: &mut egui::Ui, on: &mut bool, icon_on: Icon, icon_off: Icon, tip: &str| {
+                let icon = if *on { icon_on } else { icon_off };
+                let color = if *on { theme::WARNING } else { theme::MUTED };
+                let button = egui::Button::image(icons::image(icon, 16.0).tint(color))
+                    .frame_when_inactive(*on)
+                    .min_size(vec2(28.0, 24.0));
+                if ui.add(button).on_hover_text(tip).clicked() {
+                    *on = !*on;
+                }
+            };
+            toggle(ui, &mut track.muted, Icon::VolumeOff, Icon::Volume, "靜音");
+            if is_video {
+                toggle(ui, &mut track.hidden, Icon::EyeOff, Icon::Eye, "隱藏畫面");
+            }
+            toggle(ui, &mut track.locked, Icon::Lock, Icon::Unlock, "鎖定");
+        });
+
+        let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
+        for clip in &app.project.tracks[index].clips {
+            let rect = Rect::from_min_max(
+                pos2(x_of(clip.start), row.top() + 2.0),
+                pos2(x_of(clip.end()), row.bottom() - 2.0),
+            );
+            let visible = rect.intersect(lane);
+            if !visible.is_positive() {
+                continue;
+            }
+            let selected = app.selected == Some(clip.id);
+            let track = &app.project.tracks[index];
+            let dimmed = track.hidden || (clip.muted && matches!(clip.content, Content::Audio { .. }))
+                || (track.muted && !is_video);
+            // 畫面外的列不需要解碼縮圖。
+            if ui.is_rect_visible(row) {
+                draw_clip(&painter, &mut app.thumbs, clip, rect, lane, pps, selected, dimmed);
+            }
+
+            let response = ui.interact(visible, ui.scope_id().with(("clip", clip.id)), Sense::click_and_drag());
+            let edge = |p: Pos2| {
+                let edge = EDGE.min(rect.width() / 4.0);
+                if p.x < rect.left() + edge {
+                    DragMode::TrimStart
+                } else if p.x > rect.right() - edge {
+                    DragMode::TrimEnd
+                } else {
+                    DragMode::Move
+                }
+            };
+            if let Some(p) = response.hover_pos() {
+                ui.ctx().set_cursor_icon(if edge(p) == DragMode::Move {
+                    egui::CursorIcon::Grab
+                } else {
+                    egui::CursorIcon::ResizeHorizontal
+                });
+            }
+            if response.clicked() || response.drag_started() {
+                started = Some((clip.id, DragMode::Move, f64::NAN));
+                if response.drag_started() && !app.project.tracks[index].locked {
+                    // 以按下的位置判斷抓到哪裡。
+                    let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(rect.center());
+                    started = Some((clip.id, edge(press), t_of(press.x) - clip.start));
+                }
+            }
+        }
+    }
+
+    if let Some((id, mode, grab)) = started {
+        app.selected = Some(id);
+        if !grab.is_nan() {
+            app.view.drag = Some(Drag { id, mode, grab });
+        }
+    }
+
+    if let Some(drag) = app.view.drag {
+        let (down, pointer) = ui.input(|i| (i.pointer.primary_down(), i.pointer.interact_pos()));
+        if !down {
+            app.view.drag = None;
+        } else if let (Some(p), Some(clip)) = (pointer, app.project.clip(drag.id).cloned()) {
+            let tolerance = (SNAP / app.view.pixels_per_second) as f64;
+            let snapping = app.view.snap;
+            let snap = |t: f64| {
+                if snapping { snap_time(&app.project, t, drag.id, app.playhead, tolerance) } else { None }
+            };
+            let t = t_of(p.x);
+            match drag.mode {
+                DragMode::TrimStart => {
+                    let v = snap(t).unwrap_or(t);
+                    app.project.trim_start(drag.id, v);
+                }
+                DragMode::TrimEnd => {
+                    let v = snap(t).unwrap_or(t);
+                    app.project.trim_end(drag.id, v);
+                }
+                DragMode::Move => {
+                    let raw = (t - drag.grab).max(0.0);
+                    // 開頭或結尾都可吸附。
+                    let start = snap(raw)
+                        .or_else(|| snap(raw + clip.duration).map(|e| e - clip.duration))
+                        .unwrap_or(raw);
+                    let current = app.project.find(drag.id).map(|(t, _)| t);
+                    let target = rows
+                        .iter()
+                        .find(|(_, r)| p.y >= r.top() && p.y < r.bottom() + ROW_GAP)
+                        .map(|(i, _)| *i);
+                    let moved = target.is_some_and(|track| app.project.move_clip(drag.id, track, start));
+                    // 目標軌道放不下時，仍可在原軌道左右移動。
+                    if let (false, Some(track)) = (moved, current) {
+                        app.project.move_clip(drag.id, track, start);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((a, b)) = swap {
+        app.project.tracks.swap(a, b);
+    }
+    if let Some(i) = remove_track {
+        app.project.remove_track(i);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thumbnail_steps_are_stable_powers_of_two() {
+        assert_eq!(thumbnail_step(1.0), 1.0);
+        assert_eq!(thumbnail_step(1.9), 1.0);
+        assert_eq!(thumbnail_step(5.0), 4.0);
+        assert_eq!(thumbnail_step(0.3), 0.25);
+        assert!(thumbnail_step(0.0) > 0.0);
+    }
+}
