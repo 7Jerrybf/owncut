@@ -10,7 +10,7 @@ use owncut_core::ai::subtitles;
 use owncut_core::anim::Transition;
 use owncut_core::export::{Codec, ExportSettings, PRESETS, size_for};
 use owncut_core::ops::{self, TitleStyle};
-use owncut_core::tts::Voice;
+use owncut_core::tts::{self, Engine, Voice};
 use owncut_core::{Clip, Content, download, srt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -36,8 +36,7 @@ pub struct Panels {
     pub download_options: download::Options,
     pub subtitle: subtitles::Options,
     pub tts_text: String,
-    pub tts_voice: String,
-    pub tts_rate: i32,
+    pub tts: tts::Options,
     pub voices: Arc<Mutex<Option<Vec<Voice>>>>,
     voices_requested: bool,
     pub use_gpu: bool,
@@ -61,8 +60,7 @@ impl Default for Panels {
             download_options: Default::default(),
             subtitle: Default::default(),
             tts_text: "大家好，歡迎收看今天的影片。".into(),
-            tts_voice: String::new(),
-            tts_rate: 0,
+            tts: Default::default(),
             voices: Default::default(),
             voices_requested: false,
             use_gpu: true,
@@ -345,8 +343,14 @@ fn subtitle_panel(app: &mut App, ui: &mut egui::Ui) {
             ui.selectable_value(&mut o.language, code.to_string(), label);
         }
     });
+    if o.model == subtitles::WhisperModel::Breeze && !["auto", "zh", "en"].contains(&o.language.as_str()) {
+        hint(ui, "Breeze 是為台灣中文（含中英混合）訓練的，其他語言請改用 large-v3-turbo。");
+    }
     ui.checkbox(&mut o.traditional, "中文轉台灣繁體");
     ui.checkbox(&mut o.translate, "翻譯成英文");
+    if o.translate && o.model.for_translation() != o.model {
+        hint(ui, "這個模型不支援翻譯，翻譯時改用 small。");
+    }
     ui.add(egui::Slider::new(&mut o.max_chars, 8..=40).text("每段字數"));
     // 主要選取沒有聲音時（例如分離出的影像），改用選取中第一個有聲音的片段。
     let target = app
@@ -426,39 +430,72 @@ fn speech(app: &mut App, ui: &mut egui::Ui) {
             ctx.request_repaint();
         });
     }
-    ui.add(egui::TextEdit::multiline(&mut app.panels.tts_text).desired_rows(5).desired_width(f32::INFINITY));
+    ui.add(egui::TextEdit::multiline(&mut app.panels.tts_text).desired_rows(3).desired_width(f32::INFINITY));
     let voices = app.panels.voices.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    match voices {
-        None => {
-            ui.spinner();
+    let busy = app.jobs.is_running(JOB_TTS);
+    let Some(list) = voices else {
+        ui.spinner();
+        return;
+    };
+    // 清單依自然度排列，預設用第一個。
+    if app.panels.tts.voice.is_empty() {
+        if let Some(v) = list.first() {
+            app.panels.tts.voice = v.id.clone();
         }
-        Some(list) => {
-            if app.panels.tts_voice.is_empty() {
-                if let Some(v) = list.first() {
-                    app.panels.tts_voice = v.id.clone();
-                }
+    }
+    let mut engine = Engine::of(&app.panels.tts.voice);
+    ui.horizontal_wrapped(|ui| {
+        for e in Engine::ALL {
+            if ui.selectable_value(&mut engine, e, e.label()).clicked() {
+                // 尚未安裝時沒有語音可選，保留代號讓面板顯示安裝按鈕。
+                app.panels.tts.voice = list
+                    .iter()
+                    .find(|v| Engine::of(&v.id) == e)
+                    .map_or_else(|| if e == Engine::Edge { "edge:".into() } else { String::new() }, |v| v.id.clone());
             }
-            let current = list.iter().find(|v| v.id == app.panels.tts_voice).map_or("系統預設", |v| &v.label);
-            egui::ComboBox::from_id_salt("voice")
-                .width(ui.available_width() - 8.0)
-                .truncate()
-                .selected_text(current)
-                .show_ui(ui, |ui| {
-                    for v in &list {
-                        ui.selectable_value(&mut app.panels.tts_voice, v.id.clone(), &v.label);
-                    }
-                });
         }
+    });
+    let choices: Vec<&Voice> = list.iter().filter(|v| Engine::of(&v.id) == engine).collect();
+    let installed = !choices.is_empty();
+    if installed {
+        if !choices.iter().any(|v| v.id == app.panels.tts.voice) {
+            app.panels.tts.voice = choices[0].id.clone();
+        }
+        let current = choices.iter().find(|v| v.id == app.panels.tts.voice).map_or("", |v| &v.label);
+        egui::ComboBox::from_id_salt("voice")
+            .width(ui.available_width() - 8.0)
+            .truncate()
+            .selected_text(current)
+            .show_ui(ui, |ui| {
+                for v in &choices {
+                    ui.selectable_value(&mut app.panels.tts.voice, v.id.clone(), &v.label);
+                }
+            });
     }
-    if app.panels.tts_voice.starts_with("edge:") {
-        ui.colored_label(theme::WARNING, "線上語音會把文字傳送到 Microsoft 伺服器");
+    match engine {
+        Engine::Edge => {
+            ui.colored_label(theme::WARNING, "線上語音會把文字傳送到 Microsoft 伺服器");
+            if !installed {
+                hint(ui, "最自然的選擇。需要 Python，按下後會用 pip 安裝 edge-tts。");
+                if wide_primary(ui, !busy, Icon::Download, "安裝 edge-tts") {
+                    app.start_install_edge(ui.ctx());
+                }
+                return;
+            }
+        }
+        Engine::Local => hint(ui, "離線執行。中文為主，英文會逐字母唸出。模型未標示授權，商用前請確認。"),
+        Engine::System => {}
     }
-    ui.add(egui::Slider::new(&mut app.panels.tts_rate, -10..=10).text("語速"));
-    let ready = !app.panels.tts_text.trim().is_empty() && !app.jobs.is_running(JOB_TTS);
+    let o = &mut app.panels.tts;
+    ui.add(egui::Slider::new(&mut o.rate, -10..=10).text("語速"));
+    if engine == Engine::Edge {
+        ui.add(egui::Slider::new(&mut o.pitch, -50..=50).text("音調"));
+    }
+    ui.add(egui::Slider::new(&mut o.pause, 0.0..=2.0).fixed_decimals(1).text("換行停頓（秒）"));
+    let ready = installed && !app.panels.tts_text.trim().is_empty() && !busy;
     if wide_primary(ui, ready, Icon::Volume, "產生語音並加到播放點") {
         app.start_tts(ui.ctx());
     }
-    hint(ui, "安裝 edge-tts（pip install edge-tts）可增加更自然的線上語音。");
 }
 
 pub fn export_window(app: &mut App, ctx: &egui::Context) {

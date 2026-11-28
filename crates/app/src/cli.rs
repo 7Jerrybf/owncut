@@ -17,10 +17,11 @@ const HELP: &str = "OwnCut 影片編輯器
   owncut export <專案.json> <輸出.mp4> [--preset 4k|1440p|1080p|720p|480p]
                 [--codec h264|h265|av1] [--software] [--quality 0-51]
   owncut download <網址> [資料夾] [--height 1080] [--audio]
-  owncut subtitle <媒體> [輸出.srt] [--lang auto|zh|en] [--model base|small|large]
+  owncut subtitle <媒體> [輸出.srt] [--lang auto|zh|en] [--model breeze|large|small|base]
   owncut separate <媒體>                  分離人聲與伴奏
   owncut matte <媒體> [--model person|general]  產生去背遮罩
-  owncut tts <文字> [--voice 名稱]
+  owncut tts <文字> [--voice 名稱] [--rate -10..10] [--pitch -50..50] [--pause 秒]
+  owncut install-edge-tts                安裝 Edge 線上語音（pip）
   owncut voices                          列出語音
   owncut doctor                          檢查外部工具";
 
@@ -136,10 +137,24 @@ pub fn run(args: &[String]) -> Result<()> {
             println!("{}", matte.path.display());
         }
         "tts" => {
-            let voice = option(&mut args, "--voice")?.unwrap_or_default();
-            let path = tts::synthesize(arg(&args, 0, "文字")?, &voice, 0, &task)?;
+            let mut options = tts::Options { voice: option(&mut args, "--voice")?.unwrap_or_default(), ..Default::default() };
+            if let Some(v) = option(&mut args, "--rate")? {
+                options.rate = v.parse().context("--rate 需為整數")?;
+            }
+            if let Some(v) = option(&mut args, "--pitch")? {
+                options.pitch = v.parse().context("--pitch 需為整數")?;
+            }
+            if let Some(v) = option(&mut args, "--pause")? {
+                options.pause = v.parse().context("--pause 需為秒數")?;
+            }
+            let path = tts::synthesize(arg(&args, 0, "文字")?, &options, &task)?;
             eprintln!();
             println!("{}", path.display());
+        }
+        "install-edge-tts" => {
+            tts::install_edge(&task)?;
+            eprintln!();
+            println!("edge-tts 已可使用");
         }
         "voices" => {
             for v in tts::voices() {
@@ -160,7 +175,6 @@ fn doctor() {
         ("yt-dlp", "--version", "網址下載"),
         ("node", "--version", "YouTube 下載（或 deno）"),
         ("deno", "--version", "YouTube 下載（或 node）"),
-        ("edge-tts", "--version", "選用：線上語音"),
     ] {
         let found = ffmpeg::command(ffmpeg::tool(name)).arg(version_flag).output().ok().filter(|o| o.status.success());
         match found {
@@ -173,6 +187,11 @@ fn doctor() {
         .output()
         .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("model"));
     println!("{} ffmpeg whisper 濾鏡（自動字幕）", if whisper { "✔" } else { "✘" });
+    if tts::edge_available() {
+        println!("✔ edge-tts（線上語音）");
+    } else {
+        println!("✘ edge-tts  未安裝（選用：線上語音；執行 owncut install-edge-tts）");
+    }
     for codec in Codec::ALL {
         let ok = export::nvenc_available(codec);
         println!("{} NVENC {}", if ok { "✔" } else { "－" }, codec.label());

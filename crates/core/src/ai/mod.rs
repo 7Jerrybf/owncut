@@ -34,11 +34,6 @@ pub const MDX_VOCAL: Model = Model {
     url: "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Voc_FT.onnx",
     approx_mb: 64,
 };
-pub const SILERO_VAD: Model = Model {
-    file: "ggml-silero-v5.1.2.bin",
-    url: "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin",
-    approx_mb: 1,
-};
 
 /// OwnCut 資料目錄（模型、產生的素材）。可用 `OWNCUT_DATA` 覆寫。
 pub fn data_dir() -> PathBuf {
@@ -127,7 +122,7 @@ fn environment() -> Result<&'static Environment> {
 }
 
 /// 建立推論工作階段。`gpu` 為 true 時嘗試 DirectML，失敗自動退回 CPU。
-fn session(path: &Path, gpu: bool) -> Result<Session> {
+pub(crate) fn session(path: &Path, gpu: bool) -> Result<Session> {
     let env = environment()?;
     let build = |gpu: bool| -> Result<Session, String> {
         let mut builder = Session::builder(env)

@@ -543,16 +543,26 @@ impl App {
     }
 
     fn start_tts(&mut self, ctx: &egui::Context) {
-        let (text, voice, rate) = (self.panels.tts_text.clone(), self.panels.tts_voice.clone(), self.panels.tts_rate);
+        let (text, options) = (self.panels.tts_text.clone(), self.panels.tts.clone());
         let start = self.playhead;
         self.jobs.spawn(ctx, JOB_TTS, move |task| {
-            let file = tts::synthesize(&text, &voice, rate, task)?;
+            let file = tts::synthesize(&text, &options, task)?;
             let mut clip = ops::clip_from_file(&file, start)?;
             clip.name = format!("配音｜{}", text.chars().take(12).collect::<String>());
             Ok(Box::new(move |p: &mut Project| {
                 p.add_clip(clip);
                 Ok("已加入配音".into())
             }))
+        });
+    }
+
+    fn start_install_edge(&mut self, ctx: &egui::Context) {
+        let voices = self.panels.voices.clone();
+        self.jobs.spawn(ctx, JOB_TTS, move |task| {
+            tts::install_edge(task)?;
+            let list = tts::voices();
+            *voices.lock().unwrap_or_else(|e| e.into_inner()) = Some(list);
+            Ok(Box::new(|_: &mut Project| Ok("edge-tts 安裝完成".into())))
         });
     }
 

@@ -219,7 +219,7 @@ impl Host {
         }
         let options = subtitles::Options {
             language: language.into(),
-            model: subtitles::WhisperModel::from_key(model).context("模型需為 base、small 或 large")?,
+            model: subtitles::WhisperModel::from_key(model).context("模型需為 breeze、large、small 或 base")?,
             ..Default::default()
         };
         let segments = subtitles::transcribe(&path, clip.source_in, used, &options, &self.task)?;
@@ -227,8 +227,8 @@ impl Host {
         Ok(ids.into_iter().map(|i| Dynamic::from_int(i as i64)).collect())
     }
 
-    fn tts(&self, text: &str, voice: &str, start: f64) -> Result<i64> {
-        let path = tts::synthesize(text, voice, 0, &self.task)?;
+    fn tts(&self, text: &str, options: tts::Options, start: f64) -> Result<i64> {
+        let path = tts::synthesize(text, &options, &self.task)?;
         let mut clip = ops::clip_from_file(&path, start)?;
         clip.name = format!("配音｜{}", text.chars().take(12).collect::<String>());
         Ok(self.project().add_clip(clip) as i64)
@@ -284,6 +284,21 @@ impl Host {
         }
         out
     }
+}
+
+/// 腳本的語音選項：`#{ rate: 2, pitch: -5, pause: 0.5 }`。
+fn tts_options(voice: &str, extra: &Map) -> Result<tts::Options> {
+    let mut options = tts::Options { voice: voice.into(), ..Default::default() };
+    for (key, value) in extra {
+        let value = num(value)?;
+        match key.as_str() {
+            "rate" => options.rate = value.round() as i32,
+            "pitch" => options.pitch = value.round() as i32,
+            "pause" => options.pause = value,
+            other => bail!("未知的語音選項：{other}"),
+        }
+    }
+    Ok(options)
 }
 
 macro_rules! register {
@@ -405,8 +420,8 @@ fn build_engine(host: &Host) -> Engine {
     });
 
     // AI 與下載
-    register!(engine, host, "auto_subtitle", |h, id: i64| -> Array { h.auto_subtitle(id, "auto", "base") });
-    register!(engine, host, "auto_subtitle", |h, id: i64, lang: &str| -> Array { h.auto_subtitle(id, lang, "base") });
+    register!(engine, host, "auto_subtitle", |h, id: i64| -> Array { h.auto_subtitle(id, "auto", "breeze") });
+    register!(engine, host, "auto_subtitle", |h, id: i64, lang: &str| -> Array { h.auto_subtitle(id, lang, "breeze") });
     register!(engine, host, "auto_subtitle", |h, id: i64, lang: &str, model: &str| -> Array {
         h.auto_subtitle(id, lang, model)
     });
@@ -422,9 +437,14 @@ fn build_engine(host: &Host) -> Engine {
         let _ = &h;
         Ok(tts::voices().into_iter().map(|v| v.id.into()).collect())
     });
-    register!(engine, host, "tts", |h, text: &str, start: Dynamic| -> i64 { h.tts(text, "", num(&start)?) });
+    register!(engine, host, "tts", |h, text: &str, start: Dynamic| -> i64 {
+        h.tts(text, Default::default(), num(&start)?)
+    });
     register!(engine, host, "tts", |h, text: &str, voice: &str, start: Dynamic| -> i64 {
-        h.tts(text, voice, num(&start)?)
+        h.tts(text, tts::Options { voice: voice.into(), ..Default::default() }, num(&start)?)
+    });
+    register!(engine, host, "tts", |h, text: &str, voice: &str, start: Dynamic, extra: Map| -> i64 {
+        h.tts(text, tts_options(voice, &extra)?, num(&start)?)
     });
     register!(engine, host, "remove_background", |h, id: i64| -> () { h.remove_background(id, "person") });
     register!(engine, host, "remove_background", |h, id: i64, model: &str| -> () { h.remove_background(id, model) });

@@ -9,7 +9,7 @@
 | FFmpeg 8 以上（需含 `whisper` 濾鏡，Gyan full build） | 必要 | `winget install Gyan.FFmpeg` |
 | yt-dlp | 網址下載 | `winget install yt-dlp.yt-dlp` |
 | Node.js 或 Deno | YouTube 下載 | `winget install DenoLand.Deno` |
-| edge-tts（選用） | 較自然的線上語音 | `pip install edge-tts` |
+| Python + edge-tts（選用） | 最自然的線上語音 | 配音面板按「安裝 edge-tts」，或 `owncut install-edge-tts` |
 
 Rust 1.93 以上。`owncut doctor` 可檢查環境。
 
@@ -31,10 +31,10 @@ cargo test
 - **轉場**（左側「轉場」面板）：交叉溶接、淡入黑場、閃白、三向擦除、左／上推移、圓形展開、縮放進入、模糊過渡；加在兩段緊鄰畫面的交界
 - **特效**（左側「特效」面板即時預覽、調整參數、拖到片段套用）：亮度、對比、飽和度、色相、色溫、黑白、復古棕、負片、模糊、銳化、暗角、馬賽克、色彩分離、故障風、雜訊、鏡像、翻轉、綠幕去背
 - **標題與字幕**：大標題、副標題、下方名條、字幕、霓虹樣式；外框、陰影、底色、自訂字型、打字機動畫；SRT 匯入匯出
-- **自動字幕**：本機 whisper（base／small／large-v3-turbo），中文可轉台灣繁體
+- **自動字幕**：本機辨識，預設用台灣中文模型 Breeze-ASR-25（可選 large-v3-turbo／small／base），在停頓處自動切段
 - **人聲分離**：本機 MDX-Net，輸出人聲與伴奏兩條音軌
 - **背景移除**：本機 Robust Video Matting（人像）或 U²-Net（一般物體），支援影片與圖片
-- **文字轉語音**：Windows 內建語音（離線）或 edge-tts（線上）
+- **文字轉語音**：可選 Edge 線上語音（可調語速、音調、換行停頓）、本機 Breeze2-VITS 台灣女聲（離線）或 Windows 內建語音
 - **網址下載**：透過 yt-dlp，下載後自動匯入
 - **匯出**：最高 4K，H.264／H.265／AV1，支援 NVIDIA NVENC；也可擷取單一畫面
 - **腳本**：Rhai，供 AI 或自動化工具透過命令列使用（圖形介面不顯示）
@@ -76,7 +76,7 @@ cargo test
 | 編輯 | `split(id, t)`、`trim(id, start, end)`、`move_to(id, track, start)`、`remove(id)`、`ripple_delete(id)` |
 | 屬性 | `set(id, prop, value)`、`keyframe(id, prop, t, v [, easing])` |
 | 外觀 | `transition(id, name [, secs])`、`effect(id, name [, amount])`、`animate_in/animate_out(id, name, secs)`、`animate_loop(id, name, period)` |
-| AI | `auto_subtitle(id [, lang [, model]])`、`separate_vocals(id)`、`remove_background(id [, "person"\|"general"])`、`tts(text [, voice], start)`、`voices()` |
+| AI | `auto_subtitle(id [, lang [, model]])`、`separate_vocals(id)`、`remove_background(id [, "person"\|"general"])`、`tts(text [, voice], start)`、`tts(text, voice, start, #{rate, pitch, pause})`、`voices()` |
 | 字幕 | `import_srt(path)`、`export_srt(path)` |
 | 輸出入 | `download(url [, max_height])`、`export_video(path [, preset [, codec]])`、`snapshot(t, path)` |
 
@@ -89,6 +89,29 @@ cargo test
 - 緩動：`linear ease_in ease_out ease_in_out hold back bounce`
 - 匯出預設：`4k 1440p 1080p 720p 480p`；編碼：`h264 h265 av1`
 - `keyframe` 的時間是相對於片段開頭的秒數；`x`、`y` 以畫布寬高為 1，原點在中心
+
+## 字幕與配音
+
+**字幕模型**（第一次使用時下載）：
+
+| 模型 | 大小 | 適合 |
+|---|---|---|
+| `breeze`（預設） | 1.1 GB | 台灣中文、中英夾雜 |
+| `large` | 1.6 GB | 其他語言 |
+| `small` | 488 MB | 翻譯成英文（選 Breeze 或 large 翻譯時自動改用） |
+| `base` | 148 MB | 快速草稿 |
+
+開發時以 Edge 語音合成的 3 段中文（含中英夾雜，另加粉紅噪音與合成配樂版本，共 9 個檔案）量測字元錯誤率：base 4.6%（有噪音 7.7%）、large-v3-turbo 1.2%（1.9%）、Breeze 0.4%。這是合成語音，真人錄音、多人對話與真實配樂的錯誤率會比較高。
+
+**配音**：
+
+| 引擎 | 網路 | 說明 |
+|---|---|---|
+| Edge 線上（有安裝時預設） | 需要 | 最自然；**文字會傳送到 Microsoft**。非官方介面，個別語音可能暫時無法使用 |
+| 本機模型 | 首次下載約 124 MB | Breeze2-VITS 台灣女聲，22 kHz；以中文為主，英文逐字母唸出 |
+| 系統語音 | 不需要 | Windows 內建語音 |
+
+腳本的 `tts(text, start)` 未指定語音時，有安裝 edge-tts 就使用 Edge 線上語音，否則使用本機模型。
 
 ## 模型與資料
 
@@ -114,6 +137,6 @@ crates/app    egui 介面與命令列
 
 ## 第三方授權
 
-本專案程式碼為 MIT。執行時使用的外部元件各有授權，散布或商用前請自行確認：FFmpeg（所用建置為 GPL）、yt-dlp、ONNX Runtime、Whisper 模型、Robust Video Matting（GPL-3.0）、U²-Net、UVR MDX-Net 模型、Microsoft 語音服務。
+本專案程式碼為 MIT。執行時使用的外部元件各有授權，散布或商用前請自行確認：FFmpeg（所用建置為 GPL）、yt-dlp、ONNX Runtime、Whisper 模型、Breeze-ASR-25（Apache-2.0，ggml 檔由第三方轉換）、Breeze2-VITS（**模型卡未標示授權**，散布或商用前請向 MediaTek Research 確認）、Robust Video Matting（GPL-3.0）、U²-Net、UVR MDX-Net 模型、Microsoft 語音服務。
 
 下載網路影片時，請只下載您擁有權利或獲授權使用的內容，並遵守來源網站的服務條款。
