@@ -35,6 +35,25 @@ fn has_program(name: &str) -> bool {
     ffmpeg::command(ffmpeg::tool(name)).arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
+/// 讓 yt-dlp 更新自己（它會驗證下載的檔案）。網站改版時舊版常無法下載。
+pub fn update_yt_dlp(task: &Task) -> Result<String> {
+    if !has_program("yt-dlp") {
+        bail!("找不到 yt-dlp");
+    }
+    let mut cmd = ffmpeg::command(ffmpeg::tool("yt-dlp"));
+    cmd.env("PYTHONIOENCODING", "utf-8").args(["--encoding", "utf-8", "--ignore-config", "-U"]);
+    task.report(-1.0, "檢查 yt-dlp 更新");
+    let mut last = String::new();
+    ffmpeg::run_streaming(cmd, task, |line| {
+        if !line.trim().is_empty() {
+            last = line.trim().to_string();
+            task.report(-1.0, &last);
+        }
+    })?;
+    task.report(1.0, "yt-dlp 檢查完成");
+    Ok(last)
+}
+
 /// 下載單一影片，回傳檔案路徑。
 pub fn download(url: &str, dir: &Path, options: &Options, task: &Task) -> Result<PathBuf> {
     let url = validate(url)?;

@@ -36,6 +36,24 @@ foreach ($file in 'LICENSE', 'README.md', 'THIRD-PARTY.md') {
     Copy-Item -LiteralPath (Join-Path $root $file) -Destination $stage
 }
 
+# Bundle the latest yt-dlp, checked against the checksums published with the same release.
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$ProgressPreference = 'SilentlyContinue'
+$headers = @{ 'User-Agent' = 'OwnCut-packaging' }
+if ($env:GH_TOKEN) { $headers.Authorization = "Bearer $env:GH_TOKEN" }
+$latest = Invoke-RestMethod -Headers $headers -Uri 'https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest'
+$base = "https://github.com/yt-dlp/yt-dlp/releases/download/$($latest.tag_name)"
+$ytdlp = Join-Path $stage 'yt-dlp.exe'
+$sums = Join-Path $dist 'SHA2-256SUMS'
+Invoke-WebRequest -UseBasicParsing -Uri "$base/yt-dlp.exe" -OutFile $ytdlp
+Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA2-256SUMS" -OutFile $sums
+$line = Get-Content -LiteralPath $sums | Where-Object { $_ -match '^[0-9a-fA-F]{64}\s+yt-dlp\.exe$' }
+if (-not $line) { throw 'No checksum for yt-dlp.exe' }
+$expected = ($line -split '\s+')[0]
+if ((Get-FileHash -LiteralPath $ytdlp -Algorithm SHA256).Hash -ne $expected) { throw 'yt-dlp.exe checksum mismatch' }
+Remove-Item -LiteralPath $sums
+Write-Host "Bundled yt-dlp $($latest.tag_name)"
+
 # Ship the Visual C++ runtime next to the program so a fresh Windows can start it.
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 $vs = & $vswhere -latest -products '*' -property installationPath

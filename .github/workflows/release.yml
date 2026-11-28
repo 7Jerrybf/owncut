@@ -35,6 +35,9 @@ jobs:
 
       - name: Package
         shell: pwsh
+        env:
+          # Avoids the anonymous API rate limit when looking up the latest yt-dlp.
+          GH_TOKEN: ${{ github.token }}
         run: ./packaging/package.ps1 -RequireInstaller
 
       - name: Publish release

@@ -4,7 +4,7 @@ use super::icons::{self, Icon};
 use super::library::{self, Library};
 use super::selection::Selection;
 use super::theme;
-use super::{App, JOB_DOWNLOAD, JOB_EXPORT, JOB_TTS};
+use super::{App, JOB_DOWNLOAD, JOB_EXPORT, JOB_TTS, JOB_YTDLP};
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use owncut_core::ai::subtitles;
 use owncut_core::anim::Transition;
@@ -424,9 +424,14 @@ fn downloads(app: &mut App, ui: &mut egui::Ui) {
         let dir = app.panels.download_dir.display().to_string();
         ui.add(egui::Label::new(egui::RichText::new(&dir).small()).truncate()).on_hover_text(dir);
     });
-    let ready = !app.panels.url.trim().is_empty() && !app.jobs.is_running(JOB_DOWNLOAD);
+    // 更新 yt-dlp 時會替換執行檔，兩者不能同時進行。
+    let idle = !app.jobs.is_running(JOB_DOWNLOAD) && !app.jobs.is_running(JOB_YTDLP);
+    let ready = !app.panels.url.trim().is_empty() && idle;
     if wide_primary(ui, ready, Icon::Download, "下載並匯入") {
         app.start_download(ui.ctx());
+    }
+    if ui.add_enabled(idle, egui::Button::new("更新 yt-dlp")).on_hover_text("下載失敗時先更新再試一次").clicked() {
+        app.start_update_yt_dlp(ui.ctx());
     }
     ui.separator();
     hint(ui, "請僅下載您擁有權利或授權使用的內容，並遵守各網站服務條款。");

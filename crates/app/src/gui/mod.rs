@@ -34,6 +34,7 @@ use std::sync::Arc;
 
 const JOB_EXPORT: &str = "匯出影片";
 const JOB_DOWNLOAD: &str = "下載素材";
+const JOB_YTDLP: &str = "更新 yt-dlp";
 const JOB_SUBTITLE: &str = "自動字幕";
 const JOB_SEPARATE: &str = "人聲分離";
 const JOB_MATTE: &str = "背景移除";
@@ -502,7 +503,7 @@ impl App {
 
     fn reset_to(&mut self, project: Project, path: Option<PathBuf>) {
         // 背景工作的片段編號屬於舊專案，必須取消；安裝類工作與專案無關。
-        self.jobs.cancel_except(&[updates::JOB_FFMPEG, updates::JOB_UPDATE]);
+        self.jobs.cancel_except(&[updates::JOB_FFMPEG, updates::JOB_UPDATE, JOB_YTDLP]);
         self.player = None;
         self.committed = project.clone();
         self.saved = project.clone();
@@ -610,6 +611,13 @@ impl App {
                 ops::add_separated(p, clip);
                 Ok(format!("已下載並匯入 {}", file.display()))
             }))
+        });
+    }
+
+    fn start_update_yt_dlp(&mut self, ctx: &egui::Context) {
+        self.jobs.spawn(ctx, JOB_YTDLP, |task| {
+            let result = download::update_yt_dlp(task)?;
+            Ok(Box::new(move |_: &mut Project| Ok(format!("yt-dlp：{result}"))))
         });
     }
 

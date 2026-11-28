@@ -12,6 +12,7 @@
 | `OwnCut-版本-win64.zip` | 免安裝：解壓縮到可寫入的資料夾後執行 `owncut.exe` |
 
 - **FFmpeg：** 電腦上沒有時，第一次啟動會詢問是否下載（約 105 MB，只需一次）。
+- **網址下載：** 已附帶 yt-dlp；下載失敗時按下載面板的「更新 yt-dlp」。YouTube 另需 [Deno](https://deno.com) 或 Node.js（`winget install DenoLand.Deno`）。
 - **自動更新：** 啟動時檢查 GitHub 上的新版本，按「立即更新」下載、核對 SHA-256 後重新啟動。免安裝版請保留 `owncut-portable.txt`。
 - **安全提示：** 程式沒有數位簽章，Windows SmartScreen 可能顯示警告，按「其他資訊 → 仍要執行」。
 - 解除安裝不會刪除 `%LOCALAPPDATA%\OwnCut`（下載的 FFmpeg、AI 模型與產生的素材）。
@@ -21,7 +22,7 @@
 | 工具 | 用途 | 安裝（Windows） |
 |---|---|---|
 | FFmpeg 8 以上（需含 `whisper` 濾鏡，Gyan full build） | 必要 | 首次啟動時下載，或 `owncut setup-ffmpeg`、`winget install Gyan.FFmpeg` |
-| yt-dlp | 網址下載 | `winget install yt-dlp.yt-dlp` |
+| yt-dlp | 網址下載 | 下載版已附帶；自行建置用 `winget install yt-dlp.yt-dlp` |
 | Node.js 或 Deno | YouTube 下載 | `winget install DenoLand.Deno` |
 | Python + edge-tts（選用） | 最自然的線上語音 | 配音面板按「安裝 edge-tts」，或 `owncut install-edge-tts` |
 

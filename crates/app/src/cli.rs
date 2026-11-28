@@ -28,6 +28,7 @@ const HELP: &str = "OwnCut 影片編輯器
   owncut voices                          列出語音
   owncut doctor                          檢查外部工具
   owncut setup-ffmpeg                    下載 FFmpeg 到 OwnCut 資料夾
+  owncut update-ytdlp                    更新 yt-dlp
   owncut version                         顯示版本並檢查更新";
 
 /// 取出 `--name value`。
@@ -175,6 +176,11 @@ pub fn run(args: &[String]) -> Result<()> {
             setup::install_ffmpeg(&task)?;
             eprintln!();
             println!("{}", setup::ffmpeg_dir().display());
+        }
+        "update-ytdlp" => {
+            let result = download::update_yt_dlp(&task)?;
+            eprintln!();
+            println!("{result}");
         }
         "version" | "--version" => {
             println!("OwnCut {}", update::CURRENT_VERSION);
