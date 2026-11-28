@@ -161,7 +161,7 @@ fn canvas(app: &mut App, ui: &mut egui::Ui) {
     // 直接在畫面上拖曳移動選取的片段，滾輪縮放。
     let response = ui.interact(rect, ui.scope_id().with("canvas"), Sense::drag());
     let playhead = app.playhead;
-    if let Some(id) = app.selected.filter(|&id| app.editable(id)) {
+    if let Some(id) = app.selected.primary().filter(|&id| app.editable(id)) {
         if let Some(clip) = app.project.clip_mut(id).filter(|c| c.content.is_visual() && c.contains(playhead)) {
             let local = playhead - clip.start;
             let d = response.drag_delta();

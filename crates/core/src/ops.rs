@@ -43,6 +43,29 @@ pub fn import(project: &mut Project, path: &Path, start: f64) -> Result<u64> {
     Ok(project.add_clip(clip_from_file(path, start)?))
 }
 
+/// 把含聲音的影片拆成無聲的影像片段與同步的音訊片段。其他片段原樣回傳。
+pub fn split_av(mut clip: Clip) -> (Clip, Option<Clip>) {
+    let Content::Video { path, source_duration, has_audio, .. } = &mut clip.content else { return (clip, None) };
+    if !std::mem::replace(has_audio, false) {
+        return (clip, None);
+    }
+    let content = Content::Audio { path: path.clone(), source_duration: *source_duration };
+    let mut audio = Clip::new(clip.name.clone(), content, clip.start, clip.duration);
+    audio.source_in = clip.source_in;
+    audio.speed = clip.speed;
+    audio.volume = clip.volume.clone();
+    audio.muted = clip.muted;
+    audio.fade_in = clip.fade_in;
+    audio.fade_out = clip.fade_out;
+    (clip, Some(audio))
+}
+
+/// 放入片段，影片的聲音另放到音訊軌。回傳新增的 id（影像在前）。
+pub fn add_separated(project: &mut Project, clip: Clip) -> Vec<u64> {
+    let (clip, audio) = split_av(clip);
+    std::iter::once(clip).chain(audio).map(|c| project.add_clip(c)).collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TitleStyle {
     Title,
@@ -189,6 +212,21 @@ pub fn apply_stems(project: &mut Project, clip_id: u64, stems: &Stems) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_with_sound_becomes_two_clips() {
+        let mut p = Project::default();
+        let video = |has_audio| Content::Video { path: "v.mp4".into(), width: 64, height: 36, source_duration: 8.0, has_audio };
+        let ids = add_separated(&mut p, Clip::new("v", video(true), 2.0, 8.0));
+        assert_eq!(ids.len(), 2);
+        let (picture, sound) = (p.clip(ids[0]).unwrap(), p.clip(ids[1]).unwrap());
+        assert!(!picture.content.has_audio());
+        assert!(matches!(sound.content, Content::Audio { .. }));
+        assert_eq!((sound.start, sound.duration), (picture.start, picture.duration));
+        assert_eq!(p.tracks[p.find(ids[1]).unwrap().0].kind, TrackKind::Audio);
+        // 無聲影片只有一個片段。
+        assert_eq!(add_separated(&mut p, Clip::new("m", video(false), 20.0, 8.0)).len(), 1);
+    }
 
     #[test]
     fn subtitles_do_not_overlap() {

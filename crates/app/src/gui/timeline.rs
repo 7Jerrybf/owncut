@@ -5,11 +5,12 @@ use super::theme;
 use super::thumbs::{PEAKS_PER_SECOND, Thumbs};
 use super::App;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+use owncut_core::effects::EffectKind;
 use owncut_core::{Clip, Content, Project, TrackKind};
 
 pub const HEADER_W: f32 = 176.0;
 pub const VIDEO_ROW_H: f32 = 64.0;
-pub const AUDIO_ROW_H: f32 = 56.0;
+pub const AUDIO_ROW_H: f32 = 60.0;
 pub const ROW_GAP: f32 = 4.0;
 const RULER_H: f32 = 28.0;
 /// 片段上方名稱列高度。
@@ -70,10 +71,10 @@ fn clip_color(content: &Content, subtitle: bool) -> Color32 {
 }
 
 /// 找最近的吸附點。
-fn snap_time(project: &Project, t: f64, ignore: u64, playhead: f64, tolerance: f64) -> Option<f64> {
+fn snap_time(project: &Project, t: f64, ignore: &[u64], playhead: f64, tolerance: f64) -> Option<f64> {
     project
         .clips()
-        .filter(|c| c.id != ignore)
+        .filter(|c| !ignore.contains(&c.id))
         .flat_map(|c| [c.start, c.end()])
         .chain([0.0, playhead])
         .map(|p| (p, (p - t).abs()))
@@ -266,7 +267,7 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
             app.toggle_play();
         }
         ui.separator();
-        let selected = app.selected.is_some();
+        let selected = !app.selected.is_empty();
         if ui.add_enabled(selected, icons::labeled(Icon::Scissors, "分割")).on_hover_text("在播放點分割（S）").clicked() {
             app.split_selected();
         }
@@ -388,6 +389,65 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+/// Shift 範圍：兩個片段所圍的軌道與時間內的所有片段。
+fn clips_between(project: &Project, a: u64, b: u64) -> Vec<u64> {
+    let (Some((ta, ia)), Some((tb, ib))) = (project.find(a), project.find(b)) else { return vec![b] };
+    let (ca, cb) = (&project.tracks[ta].clips[ia], &project.tracks[tb].clips[ib]);
+    let (from, to) = (ca.start.min(cb.start), ca.end().max(cb.end()));
+    project.tracks[ta.min(tb)..=ta.max(tb)]
+        .iter()
+        .flat_map(|t| t.clips.iter())
+        .filter(|c| c.start < to - 1e-6 && c.end() > from + 1e-6)
+        .map(|c| c.id)
+        .collect()
+}
+
+/// 整組拖曳：抓住的片段移到 `start`，其他片段保持相對位置。
+/// 換軌只套用在與抓住片段同類的軌道，影像與聲音可以一起平移。
+fn move_selection(project: &mut Project, ids: &[u64], grabbed: u64, target: Option<usize>, start: f64) {
+    let Some((from, _)) = project.find(grabbed) else { return };
+    let kind = project.tracks[from].kind;
+    let origin = project.clip(grabbed).map_or(0.0, |c| c.start);
+    let members: Vec<(u64, usize, f64)> =
+        ids.iter().filter_map(|&id| project.find(id).map(|(t, c)| (id, t, project.tracks[t].clips[c].start))).collect();
+    let earliest = members.iter().map(|m| m.2).fold(f64::MAX, f64::min);
+    // 最前面的片段不能超出時間軸開頭。
+    let delta = (start - origin).max(-earliest);
+    let shift = target.map_or(0, |t| t as isize - from as isize);
+    let plan = |shift: isize, project: &Project| -> Vec<(u64, usize, f64)> {
+        members
+            .iter()
+            .map(|&(id, t, s)| {
+                let dest = if project.tracks[t].kind == kind { t.checked_add_signed(shift).unwrap_or(usize::MAX) } else { t };
+                (id, dest, (s + delta).max(0.0))
+            })
+            .collect()
+    };
+    let moves = plan(shift, project);
+    // 目標軌道放不下時，仍可在原軌道左右移動。
+    if !project.move_clips(&moves) && shift != 0 {
+        let moves = plan(0, project);
+        project.move_clips(&moves);
+    }
+}
+
+/// 完全落在指定範圍內的軌道標頭小按鈕。
+fn header_button(ui: &mut egui::Ui, rect: Rect, id: egui::Id, icon: Icon, color: Color32, on: bool, enabled: bool, tip: &str) -> bool {
+    let response = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+    let visuals = &ui.visuals().widgets;
+    let fill = if enabled && response.hovered() {
+        visuals.hovered.bg_fill
+    } else if on {
+        theme::BG
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, 5.0, fill);
+    let color = if enabled { color } else { theme::BORDER };
+    icons::image(icon, 16.0).tint(color).paint_at(ui, Rect::from_center_size(rect.center(), vec2(16.0, 16.0)));
+    response.on_hover_text(tip).clicked()
+}
+
 fn tracks(
     app: &mut App,
     ui: &mut egui::Ui,
@@ -400,8 +460,12 @@ fn tracks(
     let mut rows: Vec<(usize, Rect)> = Vec::with_capacity(count);
     let mut remove_track = None;
     let mut swap = None;
+    let mut clicked = None;
     let mut started: Option<(u64, DragMode, f64)> = None;
+    let mut dropped = None;
     let pps = app.view.pixels_per_second;
+    let modifiers = ui.input(|i| i.modifiers);
+    let dragging_effect = egui::DragAndDrop::has_payload_of_type::<EffectKind>(ui.ctx());
 
     // 畫面上方 = 較上層。
     for index in (0..count).rev() {
@@ -415,7 +479,10 @@ fn tracks(
         ui.painter().rect_filled(lane, 4.0, theme::BG);
 
         if row_response.clicked() {
-            app.selected = None;
+            // 按著 Ctrl／Shift 點空白處時保留目前的多選。
+            if !modifiers.command && !modifiers.shift {
+                app.selected.clear();
+            }
             if let Some(p) = row_response.interact_pointer_pos() {
                 if p.x >= origin_x {
                     app.seek(t_of(p.x));
@@ -423,50 +490,64 @@ fn tracks(
             }
         }
 
-        let track_id = app.project.tracks[index].id;
-        let mut head = ui.new_child(
-            egui::UiBuilder::new().id_salt(("track", track_id)).max_rect(header.shrink2(vec2(8.0, 4.0))),
-        );
         let track = &mut app.project.tracks[index];
-        head.spacing_mut().item_spacing = vec2(4.0, 2.0);
-        head.horizontal(|ui| {
-            icons::show(ui, if is_video { Icon::Film } else { Icon::Music }, 16.0, theme::MUTED);
-            let name = ui
-                .add(egui::Label::new(egui::RichText::new(&track.name).strong()).truncate().sense(Sense::click()))
-                .on_hover_text("按右鍵可改名、排序或刪除軌道");
-            name.context_menu(|ui| {
-                ui.text_edit_singleline(&mut track.name);
-                if ui.button("上移").clicked() && index + 1 < count {
-                    swap = Some((index, index + 1));
-                    ui.close();
-                }
-                if ui.button("下移").clicked() && index > 0 {
-                    swap = Some((index, index - 1));
-                    ui.close();
-                }
-                if ui.add(icons::labeled(Icon::Trash, "刪除軌道")).clicked() {
-                    remove_track = Some(index);
-                    ui.close();
-                }
-            });
-        });
-        head.horizontal(|ui| {
-            let toggle = |ui: &mut egui::Ui, on: &mut bool, icon_on: Icon, icon_off: Icon, tip: &str| {
-                let icon = if *on { icon_on } else { icon_off };
-                let color = if *on { theme::WARNING } else { theme::MUTED };
-                let button = egui::Button::image(icons::image(icon, 16.0).tint(color))
-                    .frame_when_inactive(*on)
-                    .min_size(vec2(28.0, 24.0));
-                if ui.add(button).on_hover_text(tip).clicked() {
-                    *on = !*on;
-                }
-            };
-            toggle(ui, &mut track.muted, Icon::VolumeOff, Icon::Volume, "靜音");
-            if is_video {
-                toggle(ui, &mut track.hidden, Icon::EyeOff, Icon::Eye, "隱藏畫面");
+        let track_id = ui.scope_id().with(("track", track.id));
+        // 上排：類型、名稱、刪除；下排：靜音、隱藏、鎖定。
+        let delete = Rect::from_min_size(pos2(header.right() - 28.0, header.top() + 4.0), vec2(24.0, 24.0));
+        let kind_icon = Rect::from_center_size(pos2(header.left() + 16.0, delete.center().y), vec2(16.0, 16.0));
+        icons::image(if is_video { Icon::Film } else { Icon::Music }, 16.0).tint(theme::MUTED).paint_at(ui, kind_icon);
+        let name_rect = Rect::from_min_max(pos2(kind_icon.right() + 6.0, delete.top()), pos2(delete.left() - 4.0, delete.bottom()));
+        let mut head = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(track_id)
+                .max_rect(name_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        head.set_clip_rect(name_rect.intersect(ui.clip_rect()));
+        let name = head
+            .add(egui::Label::new(egui::RichText::new(&track.name).strong()).truncate().sense(Sense::click()))
+            .on_hover_text("按右鍵可改名或排序軌道");
+        name.context_menu(|ui| {
+            ui.text_edit_singleline(&mut track.name);
+            if ui.button("上移").clicked() && index + 1 < count {
+                swap = Some((index, index + 1));
+                ui.close();
             }
-            toggle(ui, &mut track.locked, Icon::Lock, Icon::Unlock, "鎖定");
+            if ui.button("下移").clicked() && index > 0 {
+                swap = Some((index, index - 1));
+                ui.close();
+            }
+            if ui.add_enabled(!track.locked, icons::labeled(Icon::Trash, "刪除軌道")).clicked() {
+                remove_track = Some(index);
+                ui.close();
+            }
         });
+        let tip = match (track.locked, track.clips.len()) {
+            (true, _) => "軌道已鎖定，解鎖後才能刪除".to_string(),
+            (false, 0) => "刪除軌道".to_string(),
+            (false, n) => format!("刪除軌道（含 {n} 個片段）"),
+        };
+        let hover = ui.rect_contains_pointer(delete);
+        let color = if hover { theme::DANGER } else { theme::MUTED };
+        if header_button(ui, delete, track_id.with("delete"), Icon::Trash, color, false, !track.locked, &tip) {
+            remove_track = Some(index);
+        }
+
+        let mut x = header.left() + 6.0;
+        let mut toggle = |ui: &mut egui::Ui, key: &str, on: &mut bool, icon_on: Icon, icon_off: Icon, tip: &str| {
+            let rect = Rect::from_min_size(pos2(x, header.bottom() - 28.0), vec2(28.0, 24.0));
+            x += 32.0;
+            let icon = if *on { icon_on } else { icon_off };
+            let color = if *on { theme::WARNING } else { theme::MUTED };
+            if header_button(ui, rect, track_id.with(key), icon, color, *on, true, tip) {
+                *on = !*on;
+            }
+        };
+        toggle(ui, "mute", &mut track.muted, Icon::VolumeOff, Icon::Volume, "靜音");
+        if is_video {
+            toggle(ui, "hide", &mut track.hidden, Icon::EyeOff, Icon::Eye, "隱藏畫面");
+        }
+        toggle(ui, "lock", &mut track.locked, Icon::Lock, Icon::Unlock, "鎖定");
 
         let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
         for clip in &app.project.tracks[index].clips {
@@ -478,7 +559,7 @@ fn tracks(
             if !visible.is_positive() {
                 continue;
             }
-            let selected = app.selected == Some(clip.id);
+            let selected = app.selected.contains(&clip.id);
             let track = &app.project.tracks[index];
             let dimmed = track.hidden || (clip.muted && matches!(clip.content, Content::Audio { .. }))
                 || (track.muted && !is_video);
@@ -498,6 +579,18 @@ fn tracks(
                     DragMode::Move
                 }
             };
+            if dragging_effect {
+                if response.dnd_hover_payload::<EffectKind>().is_some() {
+                    let ok = clip.content.is_visual() && !track.locked;
+                    let color = if ok { theme::ACCENT } else { theme::DANGER };
+                    painter.rect_filled(rect, 6.0, color.gamma_multiply(0.25));
+                    painter.rect_stroke(rect, 6.0, Stroke::new(3.0, color), StrokeKind::Inside);
+                }
+                if let Some(kind) = response.dnd_release_payload::<EffectKind>() {
+                    dropped = Some((*kind, clip.id));
+                }
+                continue;
+            }
             if let Some(p) = response.hover_pos() {
                 ui.ctx().set_cursor_icon(if edge(p) == DragMode::Move {
                     egui::CursorIcon::Grab
@@ -505,20 +598,29 @@ fn tracks(
                     egui::CursorIcon::ResizeHorizontal
                 });
             }
-            if response.clicked() || response.drag_started() {
-                started = Some((clip.id, DragMode::Move, f64::NAN));
-                if response.drag_started() && !app.project.tracks[index].locked {
-                    // 以按下的位置判斷抓到哪裡。
-                    let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(rect.center());
-                    started = Some((clip.id, edge(press), t_of(press.x) - clip.start));
-                }
+            if response.clicked() {
+                clicked = Some(clip.id);
+            }
+            if response.drag_started() {
+                // 以按下的位置判斷抓到哪裡。
+                let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(rect.center());
+                started = Some((clip.id, edge(press), t_of(press.x) - clip.start));
             }
         }
     }
 
+    if let Some(id) = clicked {
+        let project = &app.project;
+        app.selected.click(id, modifiers, |&a, &b| clips_between(project, a, b));
+    }
+
     if let Some((id, mode, grab)) = started {
-        app.selected = Some(id);
-        if !grab.is_nan() {
+        // 拖曳已選取的片段時保留整組；拖曳其他片段則改選它。
+        if !app.selected.contains(&id) {
+            let keep = if modifiers.shift { egui::Modifiers::COMMAND } else { modifiers };
+            app.selected.click(id, keep, |_, &b| vec![b]);
+        }
+        if app.editable(id) {
             app.view.drag = Some(Drag { id, mode, grab });
         }
     }
@@ -530,8 +632,12 @@ fn tracks(
         } else if let (Some(p), Some(clip)) = (pointer, app.project.clip(drag.id).cloned()) {
             let tolerance = (SNAP / app.view.pixels_per_second) as f64;
             let snapping = app.view.snap;
+            let moving = match drag.mode {
+                DragMode::Move if app.selected.contains(&drag.id) => app.editable_selection(),
+                _ => vec![drag.id],
+            };
             let snap = |t: f64| {
-                if snapping { snap_time(&app.project, t, drag.id, app.playhead, tolerance) } else { None }
+                if snapping { snap_time(&app.project, t, &moving, app.playhead, tolerance) } else { None }
             };
             let t = t_of(p.x);
             match drag.mode {
@@ -549,26 +655,24 @@ fn tracks(
                     let start = snap(raw)
                         .or_else(|| snap(raw + clip.duration).map(|e| e - clip.duration))
                         .unwrap_or(raw);
-                    let current = app.project.find(drag.id).map(|(t, _)| t);
                     let target = rows
                         .iter()
                         .find(|(_, r)| p.y >= r.top() && p.y < r.bottom() + ROW_GAP)
                         .map(|(i, _)| *i);
-                    let moved = target.is_some_and(|track| app.project.move_clip(drag.id, track, start));
-                    // 目標軌道放不下時，仍可在原軌道左右移動。
-                    if let (false, Some(track)) = (moved, current) {
-                        app.project.move_clip(drag.id, track, start);
-                    }
+                    move_selection(&mut app.project, &moving, drag.id, target, start);
                 }
             }
         }
     }
 
+    if let Some((kind, id)) = dropped {
+        app.apply_effect(kind, Some(id));
+    }
     if let Some((a, b)) = swap {
         app.project.tracks.swap(a, b);
     }
     if let Some(i) = remove_track {
-        app.project.remove_track(i);
+        app.remove_track(i);
     }
 }
 

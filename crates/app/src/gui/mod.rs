@@ -7,6 +7,7 @@ mod jobs;
 mod panels;
 mod player;
 mod preview;
+mod selection;
 mod theme;
 mod thumbs;
 mod timeline;
@@ -17,11 +18,13 @@ mod tests;
 use anyhow::{Context, Result, anyhow};
 use eframe::egui::{self, Key, Modifiers};
 use jobs::Jobs;
+use selection::Selection;
 use owncut_core::ai::matting::{self, MatteModel};
 use owncut_core::ai::{separate, subtitles};
 use owncut_core::audio::AudioCache;
 use owncut_core::export::{self, ExportSettings};
-use owncut_core::{Clip, Project, download, ops, script, tts};
+use owncut_core::effects::{Effect, EffectKind};
+use owncut_core::{Clip, Project, download, ops, tts};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -31,7 +34,6 @@ const JOB_SUBTITLE: &str = "自動字幕";
 const JOB_SEPARATE: &str = "人聲分離";
 const JOB_MATTE: &str = "背景移除";
 const JOB_TTS: &str = "文字轉語音";
-const JOB_SCRIPT: &str = "執行腳本";
 const HISTORY_LIMIT: usize = 200;
 
 pub struct App {
@@ -44,7 +46,7 @@ pub struct App {
     undo: Vec<Project>,
     redo: Vec<Project>,
     path: Option<PathBuf>,
-    selected: Option<u64>,
+    selected: Selection<u64>,
     playhead: f64,
     player: Option<player::Player>,
     audio: AudioCache,
@@ -109,7 +111,7 @@ impl App {
             undo: Vec::new(),
             redo: Vec::new(),
             path: None,
-            selected: None,
+            selected: Default::default(),
             playhead: 0.0,
             player: None,
             thumbs: thumbs::Thumbs::new(ctx.clone(), audio.clone()),
@@ -172,11 +174,20 @@ impl App {
         });
     }
 
+    /// 在播放點分割所有選取的片段，之後選取後半段。
     fn split_selected(&mut self) {
-        let Some(id) = self.selected.filter(|&id| self.editable(id)) else { return };
-        match self.project.split_clip(id, self.playhead) {
-            Ok(right) => self.selected = Some(right),
-            Err(e) => self.error(e.to_string()),
+        let mut right = Vec::new();
+        let mut failure = None;
+        for id in self.editable_selection() {
+            match self.project.split_clip(id, self.playhead) {
+                Ok(new) => right.push(new),
+                Err(e) => failure = Some(e.to_string()),
+            }
+        }
+        if !right.is_empty() {
+            self.selected.replace(right);
+        } else if let Some(e) = failure {
+            self.error(e);
         }
     }
 
@@ -184,21 +195,82 @@ impl App {
         self.project.find(id).is_some_and(|(t, _)| !self.project.tracks[t].locked)
     }
 
-    fn delete_selected(&mut self, ripple: bool) {
-        let Some(id) = self.selected.filter(|&id| self.editable(id)) else { return };
-        if ripple {
-            self.project.ripple_delete(id);
-        } else {
-            self.project.remove_clip(id);
-        }
-        self.selected = None;
+    /// 選取中且軌道未鎖定的片段。
+    fn editable_selection(&self) -> Vec<u64> {
+        self.selected.items().iter().copied().filter(|&id| self.editable(id)).collect()
     }
 
+    fn delete_selected(&mut self, ripple: bool) {
+        for id in self.editable_selection() {
+            if ripple {
+                self.project.ripple_delete(id);
+            } else {
+                self.project.remove_clip(id);
+            }
+        }
+        let project = &self.project;
+        self.selected.retain(|&id| project.clip(id).is_some());
+    }
+
+    /// 複製選取的片段，整組接在原本範圍之後並保持相對位置。
     fn duplicate_selected(&mut self) {
-        let Some(clip) = self.selected.and_then(|id| self.project.clip(id)).cloned() else { return };
-        let mut copy = clip.clone();
-        copy.start = clip.end();
-        self.selected = Some(self.project.add_clip(copy));
+        let clips: Vec<Clip> = self.selected.items().iter().filter_map(|&id| self.project.clip(id)).cloned().collect();
+        if clips.is_empty() {
+            return;
+        }
+        let first = clips.iter().map(|c| c.start).fold(f64::MAX, f64::min);
+        let last = clips.iter().map(Clip::end).fold(0.0, f64::max);
+        let copies = clips
+            .into_iter()
+            .map(|mut c| {
+                c.start += last - first;
+                self.project.add_clip(c)
+            })
+            .collect();
+        self.selected.replace(copies);
+    }
+
+    /// 套用特效到片段。目標在多選之中時，整組一起套用。
+    fn apply_effect(&mut self, kind: EffectKind, target: Option<u64>) {
+        if let Some(id) = target.filter(|id| !self.selected.contains(id)) {
+            self.selected.set(id);
+        }
+        let (mut applied, mut present, mut skipped) = (0, 0, 0);
+        for id in self.selected.items().to_vec() {
+            let editable = self.editable(id);
+            match self.project.clip_mut(id) {
+                Some(c) if editable && c.content.is_visual() => {
+                    if c.effects.iter().any(|e| e.kind == kind) {
+                        present += 1;
+                    } else {
+                        c.effects.push(Effect::new(kind));
+                        applied += 1;
+                    }
+                }
+                _ => skipped += 1,
+            }
+        }
+        let name = kind.label();
+        if applied > 0 {
+            let note = if skipped > 0 { format!("（略過 {skipped} 個音訊或鎖定的片段）") } else { String::new() };
+            self.status(format!("已套用「{name}」到 {applied} 個片段{note}"));
+        } else if present > 0 {
+            self.status(format!("片段已經有「{name}」特效"));
+        } else if skipped > 0 {
+            self.error("音訊或鎖定軌道上的片段無法套用特效");
+        } else {
+            self.error("請先選取片段，或把特效拖到時間軸的片段上");
+        }
+    }
+
+    fn remove_track(&mut self, index: usize) {
+        if self.project.tracks.get(index).is_some_and(|t| !t.locked) {
+            let name = self.project.tracks[index].name.clone();
+            self.project.remove_track(index);
+            let project = &self.project;
+            self.selected.retain(|&id| project.clip(id).is_some());
+            self.status(format!("已刪除軌道「{name}」，按 Ctrl+Z 可復原"));
+        }
     }
 
     fn remember_media(&mut self, path: &Path) {
@@ -207,14 +279,27 @@ impl App {
         }
     }
 
-    fn add_to_timeline(&mut self, path: &Path) {
-        match ops::import(&mut self.project, path, self.playhead) {
-            Ok(id) => {
-                self.selected = Some(id);
-                self.remember_media(path);
-                self.warm_audio(id);
+    /// 把素材依序接在播放點之後；影片的聲音會分到音訊軌。
+    fn add_to_timeline(&mut self, paths: &[PathBuf]) {
+        let mut start = self.playhead;
+        let mut added = Vec::new();
+        for path in paths {
+            match ops::clip_from_file(path, start) {
+                Ok(clip) => {
+                    start = clip.end();
+                    let ids = ops::add_separated(&mut self.project, clip);
+                    for &id in &ids {
+                        self.warm_audio(id);
+                    }
+                    // 影像片段放最後，成為屬性面板顯示的主要項目。
+                    added.extend(ids.into_iter().rev());
+                    self.remember_media(path);
+                }
+                Err(e) => self.error(format!("無法加入素材 {}：{e:#}", path.display())),
             }
-            Err(e) => self.error(format!("無法加入素材：{e:#}")),
+        }
+        if !added.is_empty() {
+            self.selected.replace(added);
         }
     }
 
@@ -232,9 +317,7 @@ impl App {
             .add_filter("媒體", &["mp4", "mov", "mkv", "webm", "avi", "m4v", "gif", "mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "png", "jpg", "jpeg", "webp", "bmp"])
             .add_filter("所有檔案", &["*"])
             .pick_files();
-        for f in files.into_iter().flatten() {
-            self.add_to_timeline(&f);
-        }
+        self.add_to_timeline(&files.unwrap_or_default());
     }
 
     fn reset_to(&mut self, project: Project, path: Option<PathBuf>) {
@@ -247,7 +330,8 @@ impl App {
         self.undo.clear();
         self.redo.clear();
         self.path = path;
-        self.selected = None;
+        self.selected.clear();
+        self.panels.media_selected.clear();
         self.playhead = 0.0;
         self.view = Default::default();
     }
@@ -343,7 +427,7 @@ impl App {
             let file = download::download(&url, &dir, &options, task)?;
             let clip = ops::clip_from_file(&file, start)?;
             Ok(Box::new(move |p: &mut Project| {
-                p.add_clip(clip);
+                ops::add_separated(p, clip);
                 Ok(format!("已下載並匯入 {}", file.display()))
             }))
         });
@@ -422,37 +506,6 @@ impl App {
         });
     }
 
-    fn start_script(&mut self, ctx: &egui::Context) {
-        let source = self.panels.script.clone();
-        let original = self.project.clone();
-        let base = self
-            .path
-            .as_ref()
-            .and_then(|p| p.parent().map(Path::to_path_buf))
-            .unwrap_or_else(download::default_dir);
-        let log = self.panels.script_log.clone();
-        log.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        let repaint = ctx.clone();
-        self.jobs.spawn(ctx, JOB_SCRIPT, move |task| {
-            std::fs::create_dir_all(&base)?;
-            let result = script::run(&source, original.clone(), &base, task, move |line| {
-                let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
-                if log.len() >= 500 {
-                    log.remove(0);
-                }
-                log.push(line.to_string());
-                repaint.request_repaint();
-            })?;
-            Ok(Box::new(move |p: &mut Project| {
-                if *p != original {
-                    anyhow::bail!("腳本執行期間專案已被修改，為避免覆蓋，結果未套用");
-                }
-                *p = result;
-                Ok("腳本執行完成".into())
-            }))
-        });
-    }
-
     fn apply_finished_jobs(&mut self) {
         for (name, result) in self.jobs.finished() {
             match result.and_then(|apply| apply(&mut self.project)) {
@@ -523,6 +576,9 @@ impl App {
 
 impl App {
     fn layout(&mut self, ui: &mut egui::Ui) {
+        // 復原、背景工作等可能讓選取的片段消失。
+        let project = &self.project;
+        self.selected.retain(|&id| project.clip(id).is_some());
         egui::Panel::top("menu")
             .exact_size(56.0)
             .frame(theme::panel(theme::PANEL, 10))
@@ -561,6 +617,7 @@ impl App {
                     .show(ui, |ui| inspector::show(self, ui));
             });
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| transport::show(self, ui));
+        panels::drag_preview(ui.ctx());
     }
 }
 
@@ -572,14 +629,15 @@ impl eframe::App for App {
 
         let dropped: Vec<PathBuf> =
             ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
-        for f in dropped {
-            if f.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
-                if self.confirm_discard() {
-                    self.load(&f);
-                }
-            } else {
-                self.add_to_timeline(&f);
+        let (projects, media): (Vec<PathBuf>, Vec<PathBuf>) =
+            dropped.into_iter().partition(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")));
+        if let Some(p) = projects.first() {
+            if self.confirm_discard() {
+                self.load(p);
             }
+        }
+        if !media.is_empty() {
+            self.add_to_timeline(&media);
         }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {

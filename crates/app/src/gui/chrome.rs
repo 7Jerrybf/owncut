@@ -55,11 +55,11 @@ fn rail_items(app: &mut App, ui: &mut egui::Ui) {
     ui.spacing_mut().item_spacing.y = 2.0;
     for (tab, icon, label) in [
         (Tab::Media, Icon::Film, "媒體"),
+        (Tab::Effects, Icon::Sparkle, "特效"),
         (Tab::Text, Icon::Type, "標題"),
         (Tab::Download, Icon::Download, "下載"),
         (Tab::Subtitle, Icon::Captions, "字幕"),
         (Tab::Speech, Icon::Mic, "配音"),
-        (Tab::Script, Icon::Code, "腳本"),
     ] {
         let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), RAIL_ITEM_H), Sense::click());
         let selected = app.panels.tab == tab;

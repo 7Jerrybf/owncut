@@ -36,7 +36,6 @@ icons! {
     Type => "type",
     Captions => "captions",
     Mic => "mic",
-    Code => "code",
     Play => "play",
     Pause => "pause",
     SkipStart => "skip-start",

@@ -2,12 +2,13 @@
 
 use super::icons::{self, Icon};
 use super::theme;
+use super::panels::Tab;
 use super::timeline::clip_icon;
 use super::App;
 use eframe::egui::{self, Color32, DragValue, Slider, vec2};
 use owncut_core::ai::matting::MatteModel;
 use owncut_core::anim::{Animated, Easing, LoopAnim, Transition};
-use owncut_core::effects::{Effect, EffectKind};
+use owncut_core::effects::EffectKind;
 use owncut_core::project::TextStyle;
 use owncut_core::{Clip, Content, TrackKind};
 
@@ -147,17 +148,13 @@ fn animation_section(ui: &mut egui::Ui, clip: &mut Clip) {
     }
 }
 
-fn effect_section(ui: &mut egui::Ui, clip: &mut Clip, local: f64) {
-    egui::ComboBox::from_id_salt("add_effect")
-        .width(ui.available_width() - 8.0)
-        .selected_text("＋ 加入特效")
-        .show_ui(ui, |ui| {
-            for kind in EffectKind::ALL {
-                if !clip.effects.iter().any(|e| e.kind == kind) && ui.selectable_label(false, kind.label()).clicked() {
-                    clip.effects.push(Effect::new(kind));
-                }
-            }
-        });
+fn effect_section(ui: &mut egui::Ui, clip: &mut Clip, local: f64, browse: &mut bool) {
+    if clip.effects.is_empty() {
+        ui.weak("把左側「特效」拖到時間軸片段上即可套用。");
+    }
+    if ui.add(icons::labeled(Icon::Sparkle, "瀏覽特效")).clicked() {
+        *browse = true;
+    }
     let mut remove = None;
     for (i, e) in clip.effects.iter_mut().enumerate() {
         ui.separator();
@@ -195,13 +192,61 @@ enum Action {
     AutoSubtitle,
 }
 
+/// 多選時的批次操作。
+fn multi_selection(app: &mut App, ui: &mut egui::Ui) {
+    ui.heading(format!("已選取 {} 個片段", app.selected.len()));
+    ui.label(egui::RichText::new("拖曳任一片段可整組移動；把特效拖到其中一段會套用到整組。").color(theme::MUTED));
+    ui.horizontal_wrapped(|ui| {
+        if ui.add(icons::labeled(Icon::Scissors, "分割")).on_hover_text("在播放點分割（S）").clicked() {
+            app.split_selected();
+        }
+        if ui.add(icons::labeled(Icon::Copy, "複製")).on_hover_text("Ctrl+D").clicked() {
+            app.duplicate_selected();
+        }
+        if ui.add(icons::labeled(Icon::Trash, "刪除")).on_hover_text("Delete").clicked() {
+            app.delete_selected(false);
+        }
+    });
+    theme::card(ui, |ui| {
+        ui.label(egui::RichText::new("特效").strong());
+        let ids = app.editable_selection();
+        let used: Vec<EffectKind> = EffectKind::ALL
+            .into_iter()
+            .filter(|&k| ids.iter().filter_map(|&id| app.project.clip(id)).any(|c| c.effects.iter().any(|e| e.kind == k)))
+            .collect();
+        if used.is_empty() {
+            ui.weak("選取的片段尚未套用特效。");
+        }
+        for kind in used {
+            ui.horizontal(|ui| {
+                if small_icon(ui, Icon::Trash, theme::DANGER, "從所有選取片段移除") {
+                    for &id in &ids {
+                        if let Some(c) = app.project.clip_mut(id) {
+                            c.effects.retain(|e| e.kind != kind);
+                        }
+                    }
+                }
+                ui.label(kind.label());
+            });
+        }
+        if ui.add(icons::labeled(Icon::Sparkle, "瀏覽特效")).clicked() {
+            app.panels.tab = Tab::Effects;
+        }
+    });
+}
+
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
-    let Some(id) = app.selected.filter(|&id| app.project.clip(id).is_some()) else {
+    if app.selected.len() > 1 {
+        multi_selection(app, ui);
+        return;
+    }
+    let Some(id) = app.selected.primary().filter(|&id| app.project.clip(id).is_some()) else {
         project_settings(app, ui);
         return;
     };
     let playhead = app.playhead;
     let mut action = None;
+    let mut browse = false;
     let busy_matte = app.jobs.is_running(super::JOB_MATTE);
     let busy_separate = app.jobs.is_running(super::JOB_SEPARATE);
     let busy_subtitle = app.jobs.is_running(super::JOB_SUBTITLE);
@@ -268,7 +313,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         });
         section(ui, "動畫（入場／出場／循環）", true, |ui| animation_section(ui, clip));
         let has_effects = !clip.effects.is_empty();
-        section(ui, "特效", has_effects, |ui| effect_section(ui, clip, local));
+        section(ui, "特效", has_effects, |ui| effect_section(ui, clip, local, &mut browse));
     }
 
     if clip.content.has_audio() {
@@ -313,6 +358,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     app.panels.use_gpu = gpu;
+    if browse {
+        app.panels.tab = Tab::Effects;
+    }
     if let Some(end) = new_duration {
         app.project.trim_end(id, end);
     }
@@ -356,6 +404,8 @@ fn project_settings(app: &mut App, ui: &mut egui::Ui) {
         egui::Grid::new("shortcuts").num_columns(2).spacing(vec2(18.0, 6.0)).show(ui, |ui| {
             for (key, action) in [
                 ("空白鍵", "播放／暫停"),
+                ("Ctrl + 點擊", "加選／取消"),
+                ("Shift + 點擊", "範圍選取"),
                 ("S", "分割片段"),
                 ("Delete", "刪除片段"),
                 ("Ctrl + D", "複製片段"),

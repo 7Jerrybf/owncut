@@ -471,6 +471,36 @@ impl Project {
         true
     }
 
+    /// 整批移動片段 `(id, 目標軌道, 開始時間)`。任一個放不下就全部不動並回傳 false。
+    pub fn move_clips(&mut self, moves: &[(u64, usize, f64)]) -> bool {
+        let mut tracks = self.tracks.clone();
+        let mut lifted = Vec::with_capacity(moves.len());
+        // 先全部拿起來，群組成員之間才不會互相阻擋。
+        for &(id, dest, start) in moves {
+            let Some((from, c)) = tracks.iter().enumerate().find_map(|(t, track)| {
+                track.clips.iter().position(|c| c.id == id).map(|c| (t, c))
+            }) else {
+                return false;
+            };
+            let Some(to) = tracks.get(dest) else { return false };
+            if tracks[from].locked || to.locked || to.kind != tracks[from].kind || start < -1e-6 {
+                return false;
+            }
+            let mut clip = tracks[from].clips.remove(c);
+            clip.start = start.max(0.0);
+            lifted.push((dest, clip));
+        }
+        for (dest, clip) in lifted {
+            if !tracks[dest].is_free(clip.start, clip.duration, None) {
+                return false;
+            }
+            tracks[dest].clips.push(clip);
+            tracks[dest].sort();
+        }
+        self.tracks = tracks;
+        true
+    }
+
     /// 拖曳左緣：改變開始時間與素材起點，右緣固定。
     pub fn trim_start(&mut self, id: u64, new_start: f64) {
         let Some((t, c)) = self.find(id) else { return };
@@ -551,6 +581,23 @@ mod tests {
         assert_eq!(p.clip(a).unwrap().source_in, 2.0);
         p.trim_start(a, -5.0);
         assert_eq!(p.clip(a).unwrap().source_in, 0.0);
+    }
+
+    #[test]
+    fn group_moves_are_all_or_nothing() {
+        let mut p = Project::default();
+        let a = p.add_clip(text_clip(0.0, 2.0));
+        let b = p.add_clip(text_clip(2.0, 2.0));
+        let c = p.add_clip(text_clip(6.0, 2.0));
+        let t = p.find(a).unwrap().0;
+        // 相鄰的兩段一起右移，彼此不算阻擋。
+        assert!(p.move_clips(&[(a, t, 1.0), (b, t, 3.0)]));
+        // b 會撞到 c，因此 a 也不能動。
+        assert!(!p.move_clips(&[(a, t, 3.0), (b, t, 5.0)]));
+        assert_eq!(p.clip(a).unwrap().start, 1.0);
+        assert_eq!(p.clip(c).unwrap().start, 6.0);
+        // 不能移到音訊軌。
+        assert!(!p.move_clips(&[(a, 0, 1.0)]));
     }
 
     #[test]

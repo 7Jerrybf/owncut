@@ -51,9 +51,9 @@ fn setup() -> (egui::Context, App, u64, f32) {
         .step_by(4)
         .map(|y| y as f32)
         .find(|&y| {
-            app.selected = None;
+            app.selected.clear();
             click(&ctx, &mut app, pos2(x_at(2.0), y));
-            app.selected == Some(id)
+            app.selected.primary() == Some(id)
         })
         .expect("點擊片段應能選取");
     // 取列的中段，避免落在邊界。
@@ -130,10 +130,13 @@ fn every_panel_renders_for_every_clip_kind() {
     }
     let before = app.project.clone();
     app.panels.export_open = true;
-    for tab in [Tab::Media, Tab::Text, Tab::Download, Tab::Subtitle, Tab::Speech, Tab::Script] {
+    for tab in [Tab::Media, Tab::Effects, Tab::Text, Tab::Download, Tab::Subtitle, Tab::Speech] {
         app.panels.tab = tab;
         for &id in &ids {
-            app.selected = id;
+            match id {
+                Some(id) => app.selected.set(id),
+                None => app.selected.clear(),
+            }
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120.0, 2400.0))),
                 ..Default::default()
@@ -200,4 +203,156 @@ fn clicking_the_preview_scrubber_seeks() {
         (app.playhead - 5.0).abs() < 0.3
     });
     assert!(found, "playhead = {}", app.playhead);
+}
+
+/// 帶修飾鍵點擊。
+fn click_with(ctx: &egui::Context, app: &mut App, pos: Pos2, modifiers: egui::Modifiers) {
+    frame(ctx, app, vec![Event::ModifiersChanged(modifiers)]);
+    click(ctx, app, pos);
+    frame(ctx, app, vec![Event::ModifiersChanged(egui::Modifiers::NONE)]);
+}
+
+fn add_solid(app: &mut App, start: f64) -> u64 {
+    app.project.add_clip(Clip::new("c", Content::Solid { color: [0, 255, 0, 255] }, start, 2.0))
+}
+
+#[test]
+fn ctrl_and_shift_click_select_many_clips() {
+    let (ctx, mut app, a, y) = setup();
+    let b = add_solid(&mut app, 5.0);
+    let c = add_solid(&mut app, 8.0);
+    frame(&ctx, &mut app, vec![]);
+    // 避免連續點擊被當成雙擊，位置各自不同。
+    click(&ctx, &mut app, pos2(x_at(1.0), y));
+    click_with(&ctx, &mut app, pos2(x_at(9.0), y), egui::Modifiers::COMMAND);
+    assert_eq!(app.selected.items(), [a, c]);
+    click_with(&ctx, &mut app, pos2(x_at(9.2), y), egui::Modifiers::COMMAND);
+    assert_eq!(app.selected.items(), [a]);
+    click_with(&ctx, &mut app, pos2(x_at(1.5), y), egui::Modifiers::NONE);
+    click_with(&ctx, &mut app, pos2(x_at(8.5), y), egui::Modifiers::SHIFT);
+    assert_eq!(app.selected.len(), 3);
+    assert!(app.selected.contains(&b));
+    // 按著 Ctrl 點空白處保留多選。
+    click_with(&ctx, &mut app, pos2(x_at(15.0), y), egui::Modifiers::COMMAND);
+    assert_eq!(app.selected.len(), 3);
+    app.delete_selected(false);
+    assert_eq!(app.project.clips().count(), 0);
+    assert!(app.selected.is_empty());
+}
+
+#[test]
+fn dragging_a_selected_clip_moves_the_group() {
+    let (ctx, mut app, a, y) = setup();
+    let b = add_solid(&mut app, 5.0);
+    app.selected.replace(vec![a, b]);
+    frame(&ctx, &mut app, vec![]);
+    drag(&ctx, &mut app, pos2(x_at(1.0), y), pos2(x_at(3.0), y));
+    assert!((app.project.clip(a).unwrap().start - 2.0).abs() < 0.05);
+    assert!((app.project.clip(b).unwrap().start - 7.0).abs() < 0.05);
+    assert_eq!(app.selected.len(), 2);
+    // 往左拖過頭時整組停在開頭，間距不變。
+    drag(&ctx, &mut app, pos2(x_at(3.0), y), pos2(x_at(0.0), y));
+    assert!(app.project.clip(a).unwrap().start < 0.05);
+    assert!((app.project.clip(b).unwrap().start - 5.0).abs() < 0.05);
+}
+
+#[test]
+fn header_trash_button_deletes_the_track() {
+    let (ctx, mut app, id, _y) = setup();
+    let before = app.project.tracks.len();
+    let x = timeline::HEADER_W - 22.0;
+    let index = app.project.find(id).unwrap().0;
+    app.project.tracks[index].locked = true;
+    let sweep = |ctx: &egui::Context, app: &mut App| {
+        for y in (30..400).step_by(6) {
+            click(ctx, app, pos2(x, y as f32));
+            if app.project.clip(id).is_none() {
+                break;
+            }
+        }
+    };
+    sweep(&ctx, &mut app);
+    // 鎖定的軌道刪不掉，其他軌道可以。
+    assert!(app.project.clip(id).is_some());
+    assert!(app.project.tracks.len() < before);
+    app.project.tracks.iter_mut().for_each(|t| t.locked = false);
+    sweep(&ctx, &mut app);
+    assert!(app.project.clip(id).is_none());
+    assert!(app.selected.is_empty());
+}
+
+#[test]
+fn dragging_an_effect_from_the_panel_applies_it() {
+    let ctx = egui::Context::default();
+    egui_extras::install_image_loaders(&ctx);
+    theme::apply(&ctx);
+    let mut app = App::new(ctx.clone());
+    app.panels.tab = Tab::Effects;
+    let a = add_solid(&mut app, 0.0);
+    let b = add_solid(&mut app, 3.0);
+    app.selected.replace(vec![a, b]);
+    let show = |app: &mut App, events: Vec<Event>| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.layout(ui));
+        output.textures_delta.clear();
+    };
+    show(&mut app, vec![]);
+    show(&mut app, vec![]);
+    // 在左側面板由上往下找第一個可拖曳的特效。
+    let from = (80..450)
+        .step_by(8)
+        .map(|y| pos2(150.0, y as f32))
+        .find(|&p| {
+            show(&mut app, vec![Event::PointerMoved(p)]);
+            show(&mut app, vec![button(p, true)]);
+            show(&mut app, vec![Event::PointerMoved(p + vec2(30.0, 0.0))]);
+            let found = egui::DragAndDrop::has_payload_of_type::<owncut_core::effects::EffectKind>(&ctx);
+            show(&mut app, vec![button(p + vec2(30.0, 0.0), false)]);
+            show(&mut app, vec![]);
+            found
+        })
+        .expect("特效應可拖曳");
+    // 掃描時間軸找到片段並放開。
+    let applied = (500..880).step_by(10).any(|y| {
+        let to = pos2(x_at(1.0), y as f32);
+        show(&mut app, vec![Event::PointerMoved(from)]);
+        show(&mut app, vec![button(from, true)]);
+        show(&mut app, vec![Event::PointerMoved(from + vec2(30.0, 0.0))]);
+        show(&mut app, vec![Event::PointerMoved(to)]);
+        show(&mut app, vec![button(to, false)]);
+        show(&mut app, vec![]);
+        !app.project.clip(a).unwrap().effects.is_empty()
+    });
+    assert!(applied, "放到片段上應套用特效");
+    // 目標在多選中，整組都套用。
+    assert_eq!(app.project.clip(b).unwrap().effects.len(), 1);
+}
+
+#[test]
+fn effects_skip_audio_and_do_not_duplicate() {
+    use owncut_core::effects::EffectKind;
+    let mut app = App::new(egui::Context::default());
+    let picture = add_solid(&mut app, 0.0);
+    let content = Content::Audio { path: "a.wav".into(), source_duration: 9.0 };
+    let sound = app.project.add_clip(Clip::new("a", content, 0.0, 4.0));
+    app.selected.replace(vec![picture, sound]);
+    app.apply_effect(EffectKind::Blur, None);
+    app.apply_effect(EffectKind::Blur, None);
+    assert_eq!(app.project.clip(picture).unwrap().effects.len(), 1);
+    assert!(app.project.clip(sound).unwrap().effects.is_empty());
+}
+
+#[test]
+fn duplicating_a_group_keeps_its_layout() {
+    let mut app = App::new(egui::Context::default());
+    let a = add_solid(&mut app, 0.0);
+    let b = add_solid(&mut app, 3.0);
+    app.selected.replace(vec![a, b]);
+    app.duplicate_selected();
+    let starts: Vec<f64> = app.selected.items().iter().map(|&id| app.project.clip(id).unwrap().start).collect();
+    assert_eq!(starts, [5.0, 8.0]);
 }
