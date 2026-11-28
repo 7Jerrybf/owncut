@@ -538,6 +538,36 @@ fn export_window_keeps_platform_presets_and_follows_the_format() {
 }
 
 #[test]
+fn update_and_ffmpeg_notices_render_and_survive_new_projects() {
+    use owncut_core::update::Release;
+    let ctx = egui::Context::default();
+    egui_extras::install_image_loaders(&ctx);
+    theme::apply(&ctx);
+    let mut app = App::new(ctx.clone());
+    app.environment.release =
+        Some(Release { version: "9.9.9".into(), page: "https://example.invalid".into(), asset: None });
+    app.environment.ffmpeg_missing = true;
+    for dismissed in [false, true] {
+        app.environment.ffmpeg_dismissed = dismissed;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120.0, 720.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            app.layout(ui);
+            updates::ffmpeg_window(&mut app, ui.ctx());
+        });
+        output.textures_delta.clear();
+    }
+    // 開新專案不能中斷安裝中的工作。
+    app.jobs.spawn(&ctx, updates::JOB_FFMPEG, |_| Err(anyhow!("x")));
+    app.jobs.spawn(&ctx, JOB_EXPORT, |_| Err(anyhow!("x")));
+    app.reset_to(Project::default(), None);
+    assert!(app.jobs.is_running(updates::JOB_FFMPEG));
+    assert!(!app.jobs.is_running(JOB_EXPORT));
+}
+
+#[test]
 fn dragging_an_effect_from_the_panel_applies_it() {
     let ctx = egui::Context::default();
     egui_extras::install_image_loaders(&ctx);

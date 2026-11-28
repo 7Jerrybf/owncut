@@ -1,0 +1,46 @@
+# Pushing a tag such as v0.2.0 builds the Windows packages and publishes a release.
+# The tag must match the version in Cargo.toml.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that the tag matches Cargo.toml
+        shell: pwsh
+        run: |
+          if ((Get-Content Cargo.toml -Raw) -notmatch '(?m)^version\s*=\s*"([\d.]+)"') { throw 'No version found' }
+          if ("v$($Matches[1])" -ne $env:GITHUB_REF_NAME) {
+            throw "Tag $env:GITHUB_REF_NAME does not match version $($Matches[1])"
+          }
+
+      - name: Install tools
+        shell: pwsh
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          choco install innosetup -y --no-progress
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Package
+        shell: pwsh
+        run: ./packaging/package.ps1 -RequireInstaller
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = Get-ChildItem dist -File | ForEach-Object FullName
+          gh release create $env:GITHUB_REF_NAME $files --title "OwnCut $env:GITHUB_REF_NAME" --generate-notes --verify-tag

@@ -1,3 +1,4 @@
 /target
 /examples/*.mp4
 /examples/*.json
+/dist

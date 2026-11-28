@@ -62,6 +62,17 @@ impl Jobs {
         done
     }
 
+    /// 取消 `keep` 以外的工作。
+    pub fn cancel_except(&mut self, keep: &[&str]) {
+        self.running.retain(|j| {
+            let kept = keep.contains(&j.name.as_str());
+            if !kept {
+                j.task.cancel();
+            }
+            kept
+        });
+    }
+
     pub fn cancel_all(&mut self) {
         for j in &self.running {
             j.task.cancel();

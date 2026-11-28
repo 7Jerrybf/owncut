@@ -103,6 +103,7 @@ pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
             }
         });
     }
+    super::updates::notices(app, ui);
     let mut dismiss = false;
     ui.horizontal(|ui| match &app.message {
         Some((text, is_error)) => {

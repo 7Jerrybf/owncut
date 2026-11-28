@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// 尋找工具：環境變數 `OWNCUT_<NAME>` → 執行檔同目錄 → PATH。
+/// 尋找工具：環境變數 `OWNCUT_<NAME>` → 執行檔同目錄 → 自動下載的 FFmpeg → PATH。
 pub fn tool(name: &str) -> PathBuf {
     let env = format!("OWNCUT_{}", name.to_ascii_uppercase().replace('-', "_"));
     if let Some(p) = std::env::var_os(env) {
@@ -21,6 +21,10 @@ pub fn tool(name: &str) -> PathBuf {
         if beside.exists() {
             return beside;
         }
+    }
+    let downloaded = crate::setup::ffmpeg_dir().join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    if downloaded.exists() {
+        return downloaded;
     }
     PathBuf::from(name)
 }

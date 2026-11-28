@@ -57,6 +57,11 @@ pub fn download(url: &str, dir: &Path, options: &Options, task: &Task) -> Result
         };
         cmd.args(["-f", "bv*+ba/b", "-S", &sort, "--merge-output-format", "mp4"]);
     }
+    // 合併影音需要 FFmpeg；不在 PATH 上（例如自動下載的）時要告訴 yt-dlp 位置。
+    let found = ffmpeg::tool("ffmpeg");
+    if let Some(dir) = found.parent().filter(|d| !d.as_os_str().is_empty()) {
+        cmd.arg("--ffmpeg-location").arg(dir);
+    }
     // YouTube 需要 JavaScript 執行環境；沒有 deno 時改用 node。
     if !has_program("deno") && has_program("node") {
         cmd.args(["--js-runtimes", "node"]);

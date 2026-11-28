@@ -5,11 +5,10 @@ pub mod separate;
 pub mod subtitles;
 
 use crate::task::Task;
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use ort::environment::Environment;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -63,49 +62,8 @@ pub fn ensure(model: &Model, task: &Task) -> Result<PathBuf> {
     if path.is_file() {
         return Ok(path);
     }
-    download(model.url, &path, &format!("下載模型 {}（約 {} MB）", model.file, model.approx_mb), task)?;
+    crate::fetch::download(model.url, &path, &format!("下載模型 {}（約 {} MB）", model.file, model.approx_mb), task)?;
     Ok(path)
-}
-
-fn download(url: &str, dest: &Path, label: &str, task: &Task) -> Result<()> {
-    let dir = dest.parent().context("無效的模型路徑")?;
-    std::fs::create_dir_all(dir)?;
-    task.report(0.0, label);
-    let mut response = ureq::get(url).call().with_context(|| format!("下載失敗：{url}"))?;
-    let length: Option<u64> =
-        response.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
-    // 暫存檔名含行程編號，避免兩個執行個體互相覆寫。
-    let partial = dest.with_extension(format!("{}.part", std::process::id()));
-    let result = (|| -> Result<()> {
-        let mut file = std::fs::File::create(&partial)?;
-        let mut reader = response.body_mut().as_reader();
-        let mut buf = vec![0u8; 256 * 1024];
-        let mut done = 0u64;
-        loop {
-            task.check()?;
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            file.write_all(&buf[..n])?;
-            done += n as u64;
-            if let Some(len) = length {
-                task.report(done as f32 / len as f32, label);
-            }
-        }
-        if length.is_some_and(|len| len != done) {
-            bail!("下載不完整");
-        }
-        file.sync_all()?;
-        Ok(())
-    })();
-    match result {
-        Ok(()) => Ok(std::fs::rename(&partial, dest)?),
-        Err(e) => {
-            let _ = std::fs::remove_file(&partial);
-            Err(e)
-        }
-    }
 }
 
 /// 整個行程共用一個 ONNX Runtime 環境（關閉遙測）。

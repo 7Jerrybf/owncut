@@ -19,6 +19,8 @@ rustfft = "6"
 ort = { version = "2.0.0-rc.15", features = ["directml"] }
 zhconv = "0.4"
 ureq = "3"
+sha2 = "0.11"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 dirs = "6"
 eframe = "0.37"
 egui = "0.37"

@@ -750,10 +750,13 @@ fn volume_slider(ui: &mut egui::Ui, rect: Rect, id: egui::Id, volume: &mut f64) 
     child.style_mut().text_styles.insert(egui::TextStyle::Body, FontId::proportional(10.0));
     child.spacing_mut().interact_size.y = 12.0;
     child.spacing_mut().slider_rail_height = 4.0;
+    // 預設的滑軌顏色與標頭底色太接近。
+    child.visuals_mut().widgets.inactive.bg_fill = theme::BORDER;
+    child.visuals_mut().selection.bg_fill = theme::ACCENT;
     let before = *volume;
     // 滑桿預設只感應拖曳，加上點擊才能偵測按兩下與右鍵。
     let response = child
-        .add(egui::Slider::new(volume, 0.0..=MAX_TRACK_VOLUME).show_value(false))
+        .add(egui::Slider::new(volume, 0.0..=MAX_TRACK_VOLUME).show_value(false).trailing_fill(true))
         .interact(Sense::click_and_drag());
     // 右鍵用來開選單，不改變音量。
     if ui.input(|i| i.pointer.secondary_down() || i.pointer.secondary_released()) {

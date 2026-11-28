@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail};
 use owncut_core::ai::{matting, separate, subtitles};
 use owncut_core::export::{self, Codec, ExportOptions, ExportSettings};
-use owncut_core::{Project, Task, download, ffmpeg, script, srt, tts};
+use owncut_core::{Project, Task, download, ffmpeg, script, setup, srt, tts, update};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -26,7 +26,9 @@ const HELP: &str = "OwnCut 影片編輯器
   owncut tts <文字> [--voice 名稱] [--rate -10..10] [--pitch -50..50] [--pause 秒]
   owncut install-edge-tts                安裝 Edge 線上語音（pip）
   owncut voices                          列出語音
-  owncut doctor                          檢查外部工具";
+  owncut doctor                          檢查外部工具
+  owncut setup-ffmpeg                    下載 FFmpeg 到 OwnCut 資料夾
+  owncut version                         顯示版本並檢查更新";
 
 /// 取出 `--name value`。
 fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
@@ -169,6 +171,18 @@ pub fn run(args: &[String]) -> Result<()> {
             }
         }
         "doctor" => doctor(),
+        "setup-ffmpeg" => {
+            setup::install_ffmpeg(&task)?;
+            eprintln!();
+            println!("{}", setup::ffmpeg_dir().display());
+        }
+        "version" | "--version" => {
+            println!("OwnCut {}", update::CURRENT_VERSION);
+            match update::check()? {
+                Some(r) => println!("有新版本 {}：{}", r.version, r.page),
+                None => println!("沒有更新的版本"),
+            }
+        }
         "help" | "--help" | "-h" => println!("{HELP}"),
         other => bail!("未知指令：{other}\n\n{HELP}"),
     }

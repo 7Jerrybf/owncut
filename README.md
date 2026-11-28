@@ -2,16 +2,30 @@
 
 用 Rust 寫的桌面影片編輯器。影像合成自行實作（預覽與匯出走同一條路徑），解碼與編碼交給 FFmpeg。
 
+## 下載（Windows 10／11，64 位元）
+
+到 [最新版本](https://github.com/7Jerrybf/owncut/releases/latest) 下載其中一個：
+
+| 檔案 | 用法 |
+|---|---|
+| `OwnCut-Setup-版本.exe` | 按兩下安裝到目前使用者（不需管理員權限），建立開始功能表捷徑 |
+| `OwnCut-版本-win64.zip` | 免安裝：解壓縮到可寫入的資料夾後執行 `owncut.exe` |
+
+- **FFmpeg：** 電腦上沒有時，第一次啟動會詢問是否下載（約 105 MB，只需一次）。
+- **自動更新：** 啟動時檢查 GitHub 上的新版本，按「立即更新」下載、核對 SHA-256 後重新啟動。免安裝版請保留 `owncut-portable.txt`。
+- **安全提示：** 程式沒有數位簽章，Windows SmartScreen 可能顯示警告，按「其他資訊 → 仍要執行」。
+- 解除安裝不會刪除 `%LOCALAPPDATA%\OwnCut`（下載的 FFmpeg、AI 模型與產生的素材）。
+
 ## 需求
 
 | 工具 | 用途 | 安裝（Windows） |
 |---|---|---|
-| FFmpeg 8 以上（需含 `whisper` 濾鏡，Gyan full build） | 必要 | `winget install Gyan.FFmpeg` |
+| FFmpeg 8 以上（需含 `whisper` 濾鏡，Gyan full build） | 必要 | 首次啟動時下載，或 `owncut setup-ffmpeg`、`winget install Gyan.FFmpeg` |
 | yt-dlp | 網址下載 | `winget install yt-dlp.yt-dlp` |
 | Node.js 或 Deno | YouTube 下載 | `winget install DenoLand.Deno` |
 | Python + edge-tts（選用） | 最自然的線上語音 | 配音面板按「安裝 edge-tts」，或 `owncut install-edge-tts` |
 
-Rust 1.93 以上。`owncut doctor` 可檢查環境。
+自行建置需要 Rust 1.93 以上。`owncut doctor` 可檢查環境。
 
 ## 建置與執行
 
@@ -21,7 +35,14 @@ cargo build --release
 .\target\release\owncut.exe run examples\showcase.rhai
 .\target\release\owncut.exe help                    # 命令列用法
 cargo test
+powershell -File packaging\package.ps1              # 打包到 dist\（安裝檔需要 Inno Setup 6）
 ```
+
+### 發行新版本
+
+1. 修改 `Cargo.toml` 的 `version`，執行 `cargo build` 更新 `Cargo.lock`，提交。
+2. `git tag v版本號`，再 `git push origin main v版本號`。
+3. GitHub Actions 會測試、打包並建立 Release；使用中的 OwnCut 下次啟動就會看到更新。
 
 ## 功能
 

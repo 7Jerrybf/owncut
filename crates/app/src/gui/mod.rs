@@ -14,6 +14,7 @@ mod theme;
 mod thumbs;
 mod timeline;
 mod transport;
+mod updates;
 #[cfg(test)]
 mod tests;
 
@@ -66,6 +67,7 @@ pub struct App {
     move_drag: Option<canvas::MoveDrag>,
     panels: panels::Panels,
     jobs: Jobs,
+    environment: updates::Environment,
     message: Option<(String, bool)>,
     allow_close: bool,
 }
@@ -86,6 +88,7 @@ pub fn run(open: Option<PathBuf>) -> Result<()> {
             egui_extras::install_image_loaders(&cc.egui_ctx);
             theme::apply(&cc.egui_ctx);
             let mut app = App::new(cc.egui_ctx.clone());
+            app.check_environment(&cc.egui_ctx);
             if let Some(p) = open {
                 app.load(&p);
             }
@@ -135,6 +138,7 @@ impl App {
             move_drag: None,
             panels: Default::default(),
             jobs: Default::default(),
+            environment: Default::default(),
             message: None,
             allow_close: false,
         }
@@ -497,8 +501,8 @@ impl App {
     }
 
     fn reset_to(&mut self, project: Project, path: Option<PathBuf>) {
-        // 背景工作的片段編號屬於舊專案，必須取消。
-        self.jobs.cancel_all();
+        // 背景工作的片段編號屬於舊專案，必須取消；安裝類工作與專案無關。
+        self.jobs.cancel_except(&[updates::JOB_FFMPEG, updates::JOB_UPDATE]);
         self.player = None;
         self.committed = project.clone();
         self.saved = project.clone();
@@ -869,6 +873,8 @@ impl eframe::App for App {
         self.thumbs.update();
         self.layout(ui);
         panels::export_window(self, &ctx);
+        updates::ffmpeg_window(self, &ctx);
+        self.apply_update(&ctx);
 
         // 專案有變動時更新快照。
         if *self.shared != self.project {

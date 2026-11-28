@@ -16,4 +16,6 @@ rustfft.workspace = true
 ort.workspace = true
 zhconv.workspace = true
 ureq.workspace = true
+sha2.workspace = true
+zip.workspace = true
 dirs.workspace = true
