@@ -499,6 +499,45 @@ fn audio_track_header_slider_sets_the_track_volume() {
 }
 
 #[test]
+fn export_window_keeps_platform_presets_and_follows_the_format() {
+    use owncut_core::export::{Format, Platform};
+    let ctx = egui::Context::default();
+    egui_extras::install_image_loaders(&ctx);
+    theme::apply(&ctx);
+    let mut app = App::new(ctx.clone());
+    add_solid(&mut app, 0.0);
+    app.panels.export_open = true;
+    app.panels.export.path = Some("out.mp4".into());
+    let show = |app: &mut App| {
+        for _ in 0..3 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120.0, 720.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| panels::export_window(app, ui.ctx()));
+            output.textures_delta.clear();
+        }
+    };
+    for platform in Platform::ALL {
+        let project = app.project.clone();
+        app.panels.export.apply(platform, &project);
+        show(&mut app);
+        // 單純顯示視窗不會把預設改掉。
+        assert!(app.panels.export.platform == Some(platform), "{platform:?}");
+        let s = app.panels.export.settings(&app.project);
+        assert!(s.bitrates(app.project.duration()).is_ok(), "{platform:?}");
+        assert_eq!(s.format(), platform.format());
+    }
+    for format in Format::ALL {
+        app.panels.export.format = format;
+        show(&mut app);
+        let s = app.panels.export.settings(&app.project);
+        assert_eq!(s.format(), format);
+        assert!(s.bitrates(2.0).is_ok(), "{format:?}");
+    }
+}
+
+#[test]
 fn dragging_an_effect_from_the_panel_applies_it() {
     let ctx = egui::Context::default();
     egui_extras::install_image_loaders(&ctx);

@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use owncut_core::ai::{matting, separate, subtitles};
-use owncut_core::export::{self, Codec, ExportSettings};
+use owncut_core::export::{self, Codec, ExportOptions, ExportSettings};
 use owncut_core::{Project, Task, download, ffmpeg, script, srt, tts};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,8 +14,11 @@ const HELP: &str = "OwnCut 影片編輯器
   owncut                                開啟圖形介面
   owncut <專案.json>                     以圖形介面開啟專案
   owncut run <腳本.rhai> [專案.json]      執行腳本
-  owncut export <專案.json> <輸出.mp4> [--preset 4k|1440p|1080p|720p|480p]
-                [--codec h264|h265|av1] [--software] [--quality 0-51]
+  owncut export <專案.json> <輸出檔>     副檔名決定格式：mp4 mov mkv webm gif mp3 wav
+                [--platform youtube|youtube4k|shorts|instagram|discord|gif]
+                [--preset 4k|1440p|1080p|720p|480p] [--aspect 16:9] [--size 寬x高]
+                [--fit pad|crop] [--fps 30] [--codec h264|h265|av1|vp9]
+                [--quality 0-51] [--target-mb 25] [--software]
   owncut download <網址> [資料夾] [--height 1080] [--audio]
   owncut subtitle <媒體> [輸出.srt] [--lang auto|zh|en] [--model breeze|large|small|base]
   owncut separate <媒體>                  分離人聲與伴奏
@@ -77,19 +80,23 @@ pub fn run(args: &[String]) -> Result<()> {
             script::run(&source, project, &base, &task, |s| println!("{s}"))?;
         }
         "export" => {
-            let preset = option(&mut args, "--preset")?.unwrap_or_else(|| "1080p".into());
-            let codec = option(&mut args, "--codec")?.unwrap_or_else(|| "h264".into());
-            let quality = option(&mut args, "--quality")?;
-            let software = flag(&mut args, "--software");
-            let project = Project::load(Path::new(arg(&args, 0, "專案檔")?))?;
-            let (_, _, short) =
-                export::PRESETS.into_iter().find(|p| p.0 == preset).with_context(|| format!("未知預設 {preset}"))?;
-            let mut settings = ExportSettings::new(&project, arg(&args, 1, "輸出檔")?, short);
-            settings.codec = Codec::from_key(&codec).context("未知編碼")?;
-            settings.hardware = !software;
-            if let Some(q) = quality {
-                settings.quality = q.parse().context("--quality 需為整數")?;
+            let mut values = Vec::new();
+            for key in ExportOptions::KEYS {
+                if let Some(value) = option(&mut args, &format!("--{}", key.replace('_', "-")))? {
+                    values.push((key, value));
+                }
             }
+            let software = flag(&mut args, "--software");
+            if let Some(unknown) = args.iter().find(|a| a.starts_with("--")) {
+                bail!("未知的匯出選項：{unknown}\n\n{HELP}");
+            }
+            let mut options = ExportOptions::default();
+            for (key, value) in values {
+                options.set(key, &value)?;
+            }
+            let project = Project::load(Path::new(arg(&args, 0, "專案檔")?))?;
+            let mut settings: ExportSettings = options.build(&project, arg(&args, 1, "輸出檔")?)?;
+            settings.hardware = !software;
             export::export(&project, &settings, &task)?;
             eprintln!();
             println!("{}", settings.output.display());
@@ -192,7 +199,7 @@ fn doctor() {
     } else {
         println!("✘ edge-tts  未安裝（選用：線上語音；執行 owncut install-edge-tts）");
     }
-    for codec in Codec::ALL {
+    for codec in Codec::ALL.into_iter().filter(|c| c.has_hardware()) {
         let ok = export::nvenc_available(codec);
         println!("{} NVENC {}", if ok { "✔" } else { "－" }, codec.label());
     }

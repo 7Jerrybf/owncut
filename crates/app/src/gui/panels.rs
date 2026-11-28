@@ -8,10 +8,12 @@ use super::{App, JOB_DOWNLOAD, JOB_EXPORT, JOB_TTS};
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use owncut_core::ai::subtitles;
 use owncut_core::anim::Transition;
-use owncut_core::export::{Codec, ExportSettings, PRESETS, size_for};
+use owncut_core::export::{
+    Codec, ExportSettings, Fit, Format, GIF_FPS, PRESETS, Platform, size_for, size_for_aspect,
+};
 use owncut_core::ops::{self, TitleStyle};
 use owncut_core::tts::{self, Engine, Voice};
-use owncut_core::{Clip, Content, download, srt};
+use owncut_core::{Clip, Content, Project, download, srt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -41,11 +43,7 @@ pub struct Panels {
     voices_requested: bool,
     pub use_gpu: bool,
     pub export_open: bool,
-    export_path: Option<PathBuf>,
-    export_short: u32,
-    export_codec: Codec,
-    export_hardware: bool,
-    export_quality: u32,
+    pub export: ExportForm,
 }
 
 impl Default for Panels {
@@ -65,12 +63,115 @@ impl Default for Panels {
             voices_requested: false,
             use_gpu: true,
             export_open: false,
-            export_path: None,
-            export_short: 1080,
-            export_codec: Codec::H264,
-            export_hardware: true,
-            export_quality: 20,
+            export: Default::default(),
         }
+    }
+}
+
+/// 匯出視窗可選的畫面比例。
+const ASPECTS: [(u32, u32); 5] = [(16, 9), (9, 16), (1, 1), (4, 5), (21, 9)];
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Aspect {
+    Project,
+    Ratio(u32, u32),
+    Custom,
+}
+
+/// 匯出視窗目前的選擇。
+#[derive(Clone)]
+pub struct ExportForm {
+    /// 套用中的平台預設；手動改任何設定後變回自訂。
+    pub platform: Option<Platform>,
+    pub path: Option<PathBuf>,
+    pub format: Format,
+    pub aspect: Aspect,
+    /// 解析度（短邊）。
+    pub short: u32,
+    pub custom: (u32, u32),
+    pub fit: Fit,
+    /// None 表示沿用專案影格率。
+    pub fps: Option<f64>,
+    pub codec: Codec,
+    pub hardware: bool,
+    pub quality: u32,
+    pub by_size: bool,
+    pub target_mb: f64,
+    pub audio_kbps: u32,
+}
+
+impl Default for ExportForm {
+    fn default() -> Self {
+        Self {
+            platform: None,
+            path: None,
+            format: Format::Mp4,
+            aspect: Aspect::Project,
+            short: 1080,
+            custom: (1920, 1080),
+            fit: Fit::Pad,
+            fps: None,
+            codec: Codec::H264,
+            hardware: true,
+            quality: 20,
+            by_size: false,
+            target_mb: 25.0,
+            audio_kbps: 192,
+        }
+    }
+}
+
+impl ExportForm {
+    pub fn size(&self, project: &Project) -> (u32, u32) {
+        match self.aspect {
+            Aspect::Project => size_for(project, self.short),
+            Aspect::Ratio(w, h) => size_for_aspect((w, h), self.short),
+            Aspect::Custom => (self.custom.0 / 2 * 2, self.custom.1 / 2 * 2),
+        }
+    }
+
+    pub fn apply(&mut self, platform: Platform, project: &Project) {
+        let mut s = ExportSettings::new(project, "x.mp4", platform.short_side());
+        platform.apply(project, &mut s);
+        self.platform = Some(platform);
+        self.format = platform.format();
+        self.aspect = platform.aspect().map_or(Aspect::Project, |(w, h)| Aspect::Ratio(w, h));
+        self.short = platform.short_side();
+        self.fps = (s.fps != project.fps).then_some(s.fps);
+        self.codec = s.codec;
+        self.quality = s.quality;
+        self.by_size = s.target_mb.is_some();
+        if let Some(mb) = s.target_mb {
+            self.target_mb = mb;
+        }
+    }
+
+    /// 目前選擇對應的匯出設定。尚未選輸出位置時用暫時檔名，只供估算。
+    pub fn settings(&self, project: &Project) -> ExportSettings {
+        let output = self.output().unwrap_or_else(|| PathBuf::from(format!("x.{}", self.format.extension())));
+        let mut s = ExportSettings::new(project, output, self.short);
+        (s.width, s.height) = self.size(project);
+        s.fit = self.fit;
+        s.fps = self.fps.unwrap_or(if self.format == Format::Gif { project.fps.min(GIF_FPS) } else { project.fps });
+        s.codec = self.codec;
+        s.hardware = self.hardware;
+        s.quality = self.quality;
+        s.target_mb = (self.by_size && self.format.supports_target_size()).then_some(self.target_mb);
+        s.audio_kbps = self.audio_kbps;
+        s
+    }
+
+    /// 輸出路徑，副檔名跟著目前格式。
+    pub fn output(&self) -> Option<PathBuf> {
+        self.path.as_ref().map(|p| p.with_extension(self.format.extension()))
+    }
+}
+
+fn format_size(bytes: u64) -> String {
+    match bytes as f64 {
+        b if b >= 1e9 => format!("{:.2} GB", b / 1e9),
+        b if b >= 1e6 => format!("{:.1} MB", b / 1e6),
+        b => format!("{:.0} KB", (b / 1e3).max(1.0)),
     }
 }
 
@@ -498,6 +599,146 @@ fn speech(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+/// 平台以外的畫面、格式與大小設定。
+fn export_fields(ui: &mut egui::Ui, form: &mut ExportForm, project: &Project) {
+    let row = |ui: &mut egui::Ui, label: &str| {
+        ui.label(egui::RichText::new(label).strong());
+    };
+    egui::Grid::new("export_fields").num_columns(2).spacing(vec2(14.0, 8.0)).show(ui, |ui| {
+        row(ui, "格式");
+        egui::ComboBox::from_id_salt("export_format").width(220.0).selected_text(form.format.label()).show_ui(ui, |ui| {
+            for f in Format::ALL {
+                ui.selectable_value(&mut form.format, f, f.label());
+            }
+        });
+        ui.end_row();
+        if !form.format.codecs().is_empty() && !form.format.codecs().contains(&form.codec) {
+            form.codec = form.format.default_codec();
+        }
+        if !form.format.has_video() {
+            return;
+        }
+
+        row(ui, "畫面比例");
+        let name = |a: Aspect| match a {
+            Aspect::Project => format!("跟專案（{}×{}）", project.width, project.height),
+            Aspect::Ratio(w, h) => format!("{w}:{h}"),
+            Aspect::Custom => "自訂尺寸".into(),
+        };
+        let before = form.aspect;
+        egui::ComboBox::from_id_salt("export_aspect").width(220.0).selected_text(name(form.aspect)).show_ui(ui, |ui| {
+            let ratios = ASPECTS.map(|(w, h)| Aspect::Ratio(w, h));
+            for a in [Aspect::Project].into_iter().chain(ratios).chain([Aspect::Custom]) {
+                ui.selectable_value(&mut form.aspect, a, name(a));
+            }
+        });
+        // 切到自訂時從目前尺寸開始改。
+        if form.aspect == Aspect::Custom && before != Aspect::Custom {
+            let previous = ExportForm { aspect: before, ..form.clone() };
+            form.custom = previous.size(project);
+        }
+        ui.end_row();
+
+        row(ui, "解析度");
+        if form.aspect == Aspect::Custom {
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut form.custom.0).range(16..=8192).speed(2));
+                ui.label("×");
+                ui.add(egui::DragValue::new(&mut form.custom.1).range(16..=8192).speed(2));
+            });
+        } else {
+            let text = |short: u32| {
+                let (w, h) = ExportForm { short, ..form.clone() }.size(project);
+                let label = PRESETS.iter().find(|p| p.2 == short).map_or("自訂", |p| p.1);
+                format!("{label}　{w}×{h}")
+            };
+            let options: Vec<(u32, String)> = PRESETS.iter().map(|p| (p.2, text(p.2))).collect();
+            let selected = text(form.short);
+            egui::ComboBox::from_id_salt("export_short").width(220.0).selected_text(selected).show_ui(ui, |ui| {
+                for (value, label) in options {
+                    ui.selectable_value(&mut form.short, value, label);
+                }
+            });
+        }
+        ui.end_row();
+
+        let (w, h) = form.size(project);
+        // 比例明顯不同時才需要選擇補黑邊或裁切。
+        if (w as f64 / h as f64 - project.width as f64 / project.height as f64).abs() > 0.01 {
+            row(ui, "比例不同時");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut form.fit, Fit::Pad, "補黑邊");
+                ui.radio_value(&mut form.fit, Fit::Crop, "裁切填滿");
+            });
+            ui.end_row();
+        }
+
+        row(ui, "影格率");
+        let default = if form.format == Format::Gif { project.fps.min(GIF_FPS) } else { project.fps };
+        let name = |fps: Option<f64>| fps.map_or(format!("自動（{default}）"), |f| format!("{f}"));
+        egui::ComboBox::from_id_salt("export_fps").width(220.0).selected_text(name(form.fps)).show_ui(ui, |ui| {
+            let choices: &[f64] = if form.format == Format::Gif {
+                &[10.0, 15.0, 24.0, 30.0]
+            } else {
+                &[24.0, 25.0, 30.0, 50.0, 60.0]
+            };
+            for fps in [None].into_iter().chain(choices.iter().map(|&f| Some(f))) {
+                ui.selectable_value(&mut form.fps, fps, name(fps));
+            }
+        });
+        if form.format == Format::Gif {
+            form.fps = form.fps.map(|f| f.min(50.0));
+        }
+        ui.end_row();
+
+        if form.format.codecs().is_empty() {
+            return;
+        }
+        row(ui, "編碼");
+        egui::ComboBox::from_id_salt("export_codec").width(220.0).selected_text(form.codec.label()).show_ui(ui, |ui| {
+            for &c in form.format.codecs() {
+                ui.selectable_value(&mut form.codec, c, c.label());
+            }
+        });
+        ui.end_row();
+    });
+
+    if form.format.supports_target_size() {
+        if form.codec.has_hardware() {
+            ui.checkbox(&mut form.hardware, "NVIDIA 硬體編碼（不支援時自動改用 CPU）");
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("檔案大小").strong());
+            ui.radio_value(&mut form.by_size, false, "依畫質");
+            ui.radio_value(&mut form.by_size, true, "指定大小");
+        });
+        if form.by_size {
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut form.target_mb).range(0.5..=100_000.0).speed(0.5).suffix(" MB"));
+                for mb in [10.0, 25.0, 50.0, 100.0] {
+                    ui.selectable_value(&mut form.target_mb, mb, format!("{mb}"));
+                }
+            });
+        } else {
+            ui.horizontal(|ui| {
+                for (label, q) in [("高畫質", 18), ("標準", 23), ("小檔案", 28)] {
+                    ui.selectable_value(&mut form.quality, q, label);
+                }
+            });
+            ui.add(egui::Slider::new(&mut form.quality, 14..=35).text("品質（越小越清晰）"));
+        }
+    }
+    if !matches!(form.format, Format::Gif | Format::Wav) {
+        ui.horizontal(|ui| {
+            ui.label("聲音位元率");
+            for kbps in [96, 128, 192, 320] {
+                ui.selectable_value(&mut form.audio_kbps, kbps, format!("{kbps}k"));
+            }
+        });
+    }
+}
+
 pub fn export_window(app: &mut App, ctx: &egui::Context) {
     if !app.panels.export_open {
         return;
@@ -508,51 +749,91 @@ pub fn export_window(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .default_width(420.0)
+        .default_width(440.0)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            let (path, short, codec, hardware, quality) = (
-                &mut app.panels.export_path,
-                &mut app.panels.export_short,
-                &mut app.panels.export_codec,
-                &mut app.panels.export_hardware,
-                &mut app.panels.export_quality,
-            );
-            ui.label(egui::RichText::new("解析度").strong());
-            for (_, label, value) in PRESETS {
-                let (w, h) = size_for(&app.project, value);
-                ui.radio_value(short, value, format!("{label}　{w}×{h}"));
-            }
-            ui.separator();
-            egui::ComboBox::from_label("編碼").selected_text(codec.label()).show_ui(ui, |ui| {
-                for c in Codec::ALL {
-                    ui.selectable_value(codec, c, c.label());
+            let form = &mut app.panels.export;
+            let project = &app.project;
+            // 內容可捲動，匯出按鈕固定在下方。
+            let height = (ui.ctx().content_rect().height() - 260.0).max(200.0);
+            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("平台預設").strong());
+                    let name = |p: Option<Platform>| p.map_or("自訂", Platform::label);
+                    let mut chosen = form.platform;
+                    egui::ComboBox::from_id_salt("export_platform")
+                        .width(240.0)
+                        .selected_text(name(chosen))
+                        .show_ui(ui, |ui| {
+                            for p in Platform::ALL {
+                                ui.selectable_value(&mut chosen, Some(p), p.label());
+                            }
+                        });
+                    if let Some(p) = chosen.filter(|&p| form.platform != Some(p)) {
+                        form.apply(p, project);
+                    }
+                });
+                ui.separator();
+                let before = form.settings(project);
+                export_fields(ui, form, project);
+                // 手動改過設定就不再算是平台預設（只改黑邊／裁切與硬體編碼除外）。
+                let after = form.settings(project);
+                let key = |s: &ExportSettings| {
+                    (s.format(), s.width, s.height, s.fps, s.codec, s.quality, s.target_mb, s.audio_kbps)
+                };
+                if key(&before) != key(&after) {
+                    form.platform = None;
                 }
             });
-            ui.checkbox(hardware, "NVIDIA 硬體編碼（不支援時自動改用 CPU）");
-            ui.add(egui::Slider::new(quality, 14..=35).text("品質（越小越清晰）"));
             ui.separator();
-            ui.horizontal(|ui| {
-                if ui.add(icons::labeled(Icon::Folder, "輸出位置")).clicked() {
-                    if let Some(p) = rfd::FileDialog::new()
-                        .add_filter("MP4", &["mp4"])
-                        .add_filter("MKV", &["mkv"])
-                        .set_file_name(format!("{}.mp4", app.project.name))
-                        .save_file()
-                    {
-                        *path = Some(p);
+
+            let settings = form.settings(project);
+            let duration = project.duration();
+            let problem = settings.bitrates(duration).err();
+            match (&problem, settings.estimated_bytes(duration)) {
+                (Some(e), _) => {
+                    ui.colored_label(theme::WARNING, e.to_string());
+                }
+                (None, Some(bytes)) if duration > 0.0 => {
+                    let size = format_size(bytes);
+                    let text = match (settings.format(), settings.target_mb) {
+                        (_, Some(mb)) => format!("目標 {mb} MB 以內（預計約 {size}）"),
+                        (Format::Mp3 | Format::Wav, _) => format!("預估大小約 {size}"),
+                        _ => format!("粗估大小約 {size}（實際依畫面內容差異很大）"),
+                    };
+                    ui.label(format!("長度 {}　{text}", super::timeline::format_time(duration)));
+                    // 位元率太低時畫面會明顯模糊。
+                    if let Ok((Some(kbps), _)) = settings.bitrates(duration) {
+                        let pixels = settings.width as f64 * settings.height as f64 * settings.fps;
+                        if (kbps as f64 * 1000.0 / pixels) < 0.03 {
+                            ui.colored_label(theme::WARNING, "位元率偏低，建議降低解析度或加大目標大小");
+                        }
                     }
                 }
-                let text = path.as_ref().map_or("尚未選擇".into(), |p| p.display().to_string());
+                _ => {
+                    ui.weak("時間軸是空的");
+                }
+            }
+            ui.horizontal(|ui| {
+                if ui.add(icons::labeled(Icon::Folder, "輸出位置")).clicked() {
+                    let ext = form.format.extension();
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter(ext.to_uppercase(), &[ext])
+                        .set_file_name(format!("{}.{ext}", project.name))
+                        .save_file()
+                    {
+                        form.path = Some(p);
+                    }
+                }
+                let text = form.output().map_or("尚未選擇".into(), |p| p.display().to_string());
                 ui.add(egui::Label::new(egui::RichText::new(&text).small()).truncate()).on_hover_text(text);
             });
-            let ready = path.is_some() && app.project.duration() > 0.0 && !app.jobs.is_running(JOB_EXPORT);
+            if form.output().is_some_and(|p| p.exists()) {
+                ui.colored_label(theme::WARNING, "這個檔案已存在，匯出會覆蓋它");
+            }
+            let ready = form.path.is_some() && problem.is_none() && duration > 0.0 && !app.jobs.is_running(JOB_EXPORT);
             if wide_primary(ui, ready, Icon::Export, "開始匯出") {
-                if let Some(p) = path.clone() {
-                    let mut s = ExportSettings::new(&app.project, p, *short);
-                    (s.codec, s.hardware, s.quality) = (*codec, *hardware, *quality);
-                    start = Some(s);
-                }
+                start = Some(form.settings(project));
             }
         });
     app.panels.export_open = open;

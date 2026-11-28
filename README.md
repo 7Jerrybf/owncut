@@ -36,7 +36,7 @@ cargo test
 - **背景移除**：本機 Robust Video Matting（人像）或 U²-Net（一般物體），支援影片與圖片
 - **文字轉語音**：可選 Edge 線上語音（可調語速、音調、換行停頓）、本機 Breeze2-VITS 台灣女聲（離線）或 Windows 內建語音
 - **網址下載**：透過 yt-dlp，下載後自動匯入
-- **匯出**：最高 4K，H.264／H.265／AV1，支援 NVIDIA NVENC；也可擷取單一畫面
+- **匯出**：MP4／MOV／MKV／WebM／GIF，或只匯出聲音（MP3／WAV）；最高 4K，H.264／H.265／AV1／VP9，支援 NVIDIA NVENC；YouTube、Shorts、Instagram、Discord 等一鍵預設；可選畫面比例（補黑邊或裁切）、自訂尺寸、指定檔案大小；也可擷取單一畫面
 - **腳本**：Rhai，供 AI 或自動化工具透過命令列使用（圖形介面不顯示）
 
 ## 介面操作
@@ -94,7 +94,8 @@ cargo test
 - 轉場（加在 `id` 與前一段的交界，`none` 移除）：`dissolve fade_black fade_white wipe_left wipe_right wipe_up push_left push_up circle zoom blur`
 - 轉場參數寫法：`transition(id, "circle", 1.2, #{ x: 0.2, y: 0.8, softness: 0.1, easing: "linear" })`。共通 `easing`、`align`（-1～1）；擦除 `angle softness`；推移 `reverse`；圓形 `x y softness reverse`；縮放 `x y strength reverse`；淡場 `color hold`；模糊 `strength`
 - 緩動：`linear ease_in ease_out ease_in_out hold back bounce`
-- 匯出預設：`4k 1440p 1080p 720p 480p`；編碼：`h264 h265 av1`
+- 匯出：副檔名決定格式（`mp4 mov mkv webm gif mp3 wav`）；解析度預設：`4k 1440p 1080p 720p 480p`；編碼：`h264 h265 av1 vp9`
+- 匯出選項：`export_video("a.mp4", #{ platform: "shorts", fit: "crop" })`。可用 `platform`（`youtube youtube4k shorts instagram discord gif`）、`preset`、`aspect`（`"9:16"`）、`size`（`"1080x1920"`）、`fit`（`pad crop`）、`fps`、`codec`、`quality`、`target_mb`；命令列為同名的 `--` 參數（`--target-mb`）
 - `keyframe` 的時間是相對於片段開頭的秒數；`x`、`y` 以畫布寬高為 1，原點在中心
 
 ## 字幕與配音

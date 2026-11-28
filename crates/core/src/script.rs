@@ -5,7 +5,7 @@ use crate::ai::{matting, separate, subtitles};
 use crate::anim::{Easing, LoopAnim, Transition};
 use crate::effects::{Effect, EffectKind};
 use crate::transition::{self, ClipTransition, Param, TransitionKind};
-use crate::export::{self, Codec, ExportSettings};
+use crate::export::{self, ExportOptions};
 use crate::ops::{self, TitleStyle};
 use crate::project::{Clip, Content, Project, TrackKind};
 use crate::task::Task;
@@ -254,14 +254,13 @@ impl Host {
         Ok(vec![Dynamic::from_int(v as i64), Dynamic::from_int(i as i64)])
     }
 
-    fn export(&self, path: &str, preset: &str, codec: &str) -> Result<()> {
+    fn export(&self, path: &str, options: &[(&str, String)]) -> Result<()> {
         let project = self.snapshot();
-        let (_, _, short) = export::PRESETS
-            .into_iter()
-            .find(|(k, _, _)| *k == preset)
-            .with_context(|| format!("未知預設：{preset}（4k、1440p、1080p、720p、480p）"))?;
-        let mut settings = ExportSettings::new(&project, self.path(path), short);
-        settings.codec = Codec::from_key(codec).context("編碼需為 h264、h265 或 av1")?;
+        let mut wanted = ExportOptions::default();
+        for (key, value) in options {
+            wanted.set(key, value)?;
+        }
+        let settings = wanted.build(&project, self.path(path))?;
         export::export(&project, &settings, &self.task)
     }
 
@@ -521,10 +520,16 @@ fn build_engine(host: &Host) -> Engine {
     register!(engine, host, "download", |h, url: &str, max_height: i64| -> String { h.download(url, max_height) });
 
     // 輸出
-    register!(engine, host, "export_video", |h, path: &str| -> () { h.export(path, "1080p", "h264") });
-    register!(engine, host, "export_video", |h, path: &str, preset: &str| -> () { h.export(path, preset, "h264") });
+    register!(engine, host, "export_video", |h, path: &str| -> () { h.export(path, &[]) });
+    register!(engine, host, "export_video", |h, path: &str, preset: &str| -> () {
+        h.export(path, &[("preset", preset.into())])
+    });
     register!(engine, host, "export_video", |h, path: &str, preset: &str, codec: &str| -> () {
-        h.export(path, preset, codec)
+        h.export(path, &[("preset", preset.into()), ("codec", codec.into())])
+    });
+    register!(engine, host, "export_video", |h, path: &str, options: Map| -> () {
+        let options: Vec<(&str, String)> = options.iter().map(|(k, v)| (k.as_str(), v.to_string())).collect();
+        h.export(path, &options)
     });
     register!(engine, host, "snapshot", |h, t: Dynamic, path: &str| -> () {
         let p = h.snapshot();
