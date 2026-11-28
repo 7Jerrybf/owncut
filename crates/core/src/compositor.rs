@@ -5,6 +5,7 @@ use crate::ffmpeg::VideoDecoder;
 use crate::frame::{Frame, Placement};
 use crate::project::{Clip, Content, Project, TrackKind};
 use crate::text;
+use crate::transition;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,10 @@ pub struct Renderer {
     counter: u64,
     /// 最近一次合成中無法繪製的片段與原因。
     pub errors: Vec<String>,
+    /// 最近一次合成各片段在縮放 1.0 時佔畫布寬高的比例（介面畫外框用）。
+    pub bounds: HashMap<u64, (f64, f64)>,
+    /// 互動預覽用：解碼尺寸分級，拖曳縮放時不必每次重啟解碼器。匯出保持精確尺寸。
+    pub stable_decode: bool,
 }
 
 fn even_min(v: f64) -> u32 {
@@ -38,13 +43,20 @@ impl Renderer {
     pub fn render(&mut self, project: &Project, t: f64, width: u32, height: u32) -> Frame {
         self.counter += 1;
         self.errors.clear();
+        self.bounds.clear();
         let [r, g, b] = project.background;
         let mut canvas = Frame::filled(width, height, [r, g, b, 255]);
         for track in project.tracks.iter().filter(|t| t.kind == TrackKind::Video && !t.hidden) {
+            if let Some(active) = track.transition_at(t) {
+                // 前後兩段各自疊在下層畫面上，再把兩張完整畫面混合。
+                let mut from = canvas.clone();
+                self.draw_or_report(project, active.from, t, &mut from);
+                self.draw_or_report(project, active.to, t, &mut canvas);
+                canvas = transition::blend(active.kind, from, canvas, active.progress);
+                continue;
+            }
             for clip in track.clips.iter().filter(|c| c.contains(t) && c.content.is_visual()) {
-                if let Err(e) = self.draw(project, clip, t, &mut canvas) {
-                    self.errors.push(format!("{}：{e:#}", clip.name));
-                }
+                self.draw_or_report(project, clip, t, &mut canvas);
             }
         }
         let counter = self.counter;
@@ -52,8 +64,15 @@ impl Renderer {
         canvas
     }
 
+    fn draw_or_report(&mut self, project: &Project, clip: &Clip, t: f64, canvas: &mut Frame) {
+        if let Err(e) = self.draw(project, clip, t, canvas) {
+            self.errors.push(format!("{}：{e:#}", clip.name));
+        }
+    }
+
     fn draw(&mut self, project: &Project, clip: &Clip, t: f64, canvas: &mut Frame) -> Result<()> {
-        let local = (t - clip.start).max(0.0);
+        // 轉場期間會畫到片段範圍外，動畫停在頭尾。
+        let local = (t - clip.start).clamp(0.0, (clip.duration - 1e-6).max(0.0));
         let anim = clip.animations.evaluate(local, clip.duration);
         let tr = &clip.transform;
         let scale = tr.scale.at(local).max(0.0) * anim.scale;
@@ -63,7 +82,11 @@ impl Renderer {
         }
         let (w, h) = (canvas.width as f64, canvas.height as f64);
         // 解碼尺寸取整段最大縮放，避免縮放動畫過程中不斷重啟解碼器。
-        let peak = tr.scale.keys.iter().map(|k| k.v).reduce(f64::max).unwrap_or(tr.scale.value).max(0.05);
+        let mut peak = tr.scale.keys.iter().map(|k| k.v).reduce(f64::max).unwrap_or(tr.scale.value).max(0.05);
+        if self.stable_decode {
+            // 取 2 的次方（至少 0.25）。
+            peak = peak.max(0.25).log2().ceil().exp2();
+        }
 
         // `layer_scale`：圖層像素到畫布像素。
         let (layer, layer_scale): (Arc<Frame>, f64) = match &clip.content {
@@ -72,7 +95,8 @@ impl Renderer {
                 let decode = (fit * peak).min(1.0f64.max(fit));
                 let (dw, dh) = (even_min(*sw as f64 * decode), even_min(*sh as f64 * decode));
                 let rate = project.fps / clip.speed;
-                let source_time = clip.source_time(t);
+                // 轉場需要範圍外的素材畫面；素材不足時解碼器停在首格或末格。
+                let source_time = (clip.source_in + (t - clip.start) * clip.speed).max(0.0);
                 let mut frame = self.decode((clip.id, false), path, dw, dh, rate, source_time)?;
                 if let Some(m) = clip.matte.as_ref().filter(|m| m.enabled) {
                     let mt = source_time - m.source_offset;
@@ -128,6 +152,7 @@ impl Renderer {
             }
         }
 
+        self.bounds.insert(clip.id, (layer.width as f64 * layer_scale / w, layer.height as f64 * layer_scale / h));
         let final_scale = layer_scale * scale;
         let mut cx = w / 2.0 + (tr.x.at(local) + anim.dx) * w;
         let mut cy = h / 2.0 + (tr.y.at(local) + anim.dy) * h;
@@ -194,6 +219,22 @@ mod tests {
         assert_eq!(r.render(&p, 1.5, 64, 36).pixel(32, 18), [255, 0, 0, 255]);
         assert_eq!(r.render(&p, 2.0, 64, 36).pixel(32, 18), [0, 0, 0, 255]);
         assert!(r.errors.is_empty());
+    }
+
+    #[test]
+    fn transition_blends_adjacent_clips_around_the_cut() {
+        use crate::transition::{ClipTransition, TransitionKind};
+        let mut p = Project::new(64, 36, 30.0);
+        p.add_clip(Clip::new("r", Content::Solid { color: [200, 0, 0, 255] }, 0.0, 2.0));
+        let mut blue = Clip::new("b", Content::Solid { color: [0, 0, 200, 255] }, 2.0, 2.0);
+        blue.transition = Some(ClipTransition { kind: TransitionKind::Dissolve, duration: 1.0 });
+        p.add_clip(blue);
+        let mut r = Renderer::new();
+        let mut at = |t: f64| r.render(&p, t, 64, 36).pixel(5, 5);
+        assert_eq!(at(1.4), [200, 0, 0, 255]);
+        assert_eq!(at(2.0), [100, 0, 100, 255]);
+        assert!(at(1.75)[0] > at(2.25)[0]);
+        assert_eq!(at(2.6), [0, 0, 200, 255]);
     }
 
     #[test]

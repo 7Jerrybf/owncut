@@ -28,7 +28,8 @@ cargo test
 - **多軌剪輯**：影像／音訊軌、匯入影片時影像與聲音分軌、多選批次操作、拖曳移動、跨軌、裁切、分割、波紋刪除、吸附、軌道靜音／隱藏／鎖定、變速（聲音不變調）、復原重做
 - **關鍵影格**：位置、縮放、旋轉、透明度、音量與每個特效強度；線性、漸快、漸慢、平滑、定格、回彈、彈跳
 - **動畫**：13 種入場／出場、7 種循環
-- **特效**（左側「特效」面板拖到片段套用）：亮度、對比、飽和度、色相、色溫、黑白、復古棕、負片、模糊、銳化、暗角、馬賽克、色彩分離、故障風、雜訊、鏡像、翻轉、綠幕去背
+- **轉場**（左側「轉場」面板）：交叉溶接、淡入黑場、閃白、三向擦除、左／上推移、圓形展開、縮放進入、模糊過渡；加在兩段緊鄰畫面的交界
+- **特效**（左側「特效」面板即時預覽、調整參數、拖到片段套用）：亮度、對比、飽和度、色相、色溫、黑白、復古棕、負片、模糊、銳化、暗角、馬賽克、色彩分離、故障風、雜訊、鏡像、翻轉、綠幕去背
 - **標題與字幕**：大標題、副標題、下方名條、字幕、霓虹樣式；外框、陰影、底色、自訂字型、打字機動畫；SRT 匯入匯出
 - **自動字幕**：本機 whisper（base／small／large-v3-turbo），中文可轉台灣繁體
 - **人聲分離**：本機 MDX-Net，輸出人聲與伴奏兩條音軌
@@ -40,7 +41,7 @@ cargo test
 
 ## 介面操作
 
-- 左側圖示列切換媒體庫、特效、標題、下載、字幕、配音；右側是所選片段的屬性。
+- 左側圖示列切換媒體庫、特效、轉場、標題、下載、字幕、配音；右側是所選片段的屬性。
 - 預覽畫面下方有進度列、逐格與播放控制、擷取畫面、預覽畫質。
 - 時間軸的影片與圖片片段顯示素材縮圖，聲音顯示波形。
 - 圖示為 `crates/app/assets/icons` 內的 SVG。
@@ -57,7 +58,8 @@ cargo test
 | 逐格移動 | ← → |
 | 開啟／儲存／匯入 | Ctrl+O／Ctrl+S／Ctrl+I |
 | 時間軸縮放／平移 | Ctrl+滾輪／Shift+滾輪 |
-| 移動畫面中的片段 | 選取後在預覽畫面拖曳，滾輪縮放 |
+| 套用轉場 | 從左側轉場面板拖到兩段畫面的交界，或按「全部接點」；時間軸標記可點選編輯、右鍵移除 |
+| 移動畫面中的片段 | 預設鎖定；開啟預覽下方的移動模式後拖曳、滾輪縮放，會顯示輔助線並吸附中心與邊緣（Alt 暫停吸附） |
 | 刪除軌道 | 軌道標頭的垃圾桶圖示 |
 | 軌道改名、排序 | 在軌道名稱按右鍵 |
 
@@ -73,7 +75,7 @@ cargo test
 | 片段 | `add(path [, start [, track]])`、`add_text(text, start, dur)`、`add_title(style, text, start, dur)`、`add_color(color, start, dur)` |
 | 編輯 | `split(id, t)`、`trim(id, start, end)`、`move_to(id, track, start)`、`remove(id)`、`ripple_delete(id)` |
 | 屬性 | `set(id, prop, value)`、`keyframe(id, prop, t, v [, easing])` |
-| 外觀 | `effect(id, name [, amount])`、`animate_in/animate_out(id, name, secs)`、`animate_loop(id, name, period)` |
+| 外觀 | `transition(id, name [, secs])`、`effect(id, name [, amount])`、`animate_in/animate_out(id, name, secs)`、`animate_loop(id, name, period)` |
 | AI | `auto_subtitle(id [, lang [, model]])`、`separate_vocals(id)`、`remove_background(id [, "person"\|"general"])`、`tts(text [, voice], start)`、`voices()` |
 | 字幕 | `import_srt(path)`、`export_srt(path)` |
 | 輸出入 | `download(url [, max_height])`、`export_video(path [, preset [, codec]])`、`snapshot(t, path)` |
@@ -83,6 +85,7 @@ cargo test
 - 動畫：`none fade slide_left slide_right slide_up slide_down zoom_in zoom_out spin pop bounce wipe blur typewriter`
 - 循環：`none pulse shake float spin swing blink jump`
 - 特效：`brightness contrast saturation hue temperature grayscale sepia invert blur sharpen vignette pixelate rgb_split glitch noise mirror flip chroma_key`
+- 轉場（加在 `id` 與前一段的交界，`none` 移除）：`dissolve fade_black fade_white wipe_left wipe_right wipe_up push_left push_up circle zoom blur`
 - 緩動：`linear ease_in ease_out ease_in_out hold back bounce`
 - 匯出預設：`4k 1440p 1080p 720p 480p`；編碼：`h264 h265 av1`
 - `keyframe` 的時間是相對於片段開頭的秒數；`x`、`y` 以畫布寬高為 1，原點在中心
@@ -96,7 +99,7 @@ cargo test
 ## 目前限制
 
 - 合成在 CPU 上執行。測試機（i5-13400F + RTX 5060 Ti）多圖層 4K 匯出約 12 fps，較簡單的畫面約 21 fps。
-- 沒有獨立的轉場物件；用上下兩軌重疊加入場／出場動畫達成。
+- 轉場只作用在畫面，聲音不會自動交叉淡化；素材沒有多餘長度時，轉場期間停在首格或末格。
 - 關鍵影格沒有曲線編輯器，也不能在時間軸上拖曳。
 - 預覽往回拖曳時需要重啟解碼器，長片段會有短暫延遲。
 - 下載的模型只檢查檔案長度，沒有比對雜湊值。

@@ -69,6 +69,8 @@ icons! {
     Sparkle => "sparkle",
     Check => "check",
     Alert => "alert",
+    Transition => "transition",
+    Move => "move",
 }
 
 /// 一般圖示邊長。

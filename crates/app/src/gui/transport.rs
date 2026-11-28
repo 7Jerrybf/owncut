@@ -90,6 +90,11 @@ fn controls(app: &mut App, ui: &mut egui::Ui) {
     if ui_left.add(icons::button(Icon::Camera)).on_hover_text("把目前畫面存成圖片").clicked() {
         app.snapshot_dialog(ui_left.ctx());
     }
+    let tip = "移動模式：開啟後可在預覽畫面拖曳、滾輪縮放選取的片段";
+    if ui_left.add(icons::button(Icon::Move).selected(app.move_mode)).on_hover_text(tip).clicked() {
+        app.move_mode = !app.move_mode;
+        app.move_drag = None;
+    }
 
     let frame = 1.0 / app.project.fps;
     let mut ui_center = child(ui, "buttons", center, Layout::left_to_right(Align::Center));
@@ -158,29 +163,9 @@ fn canvas(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
 
-    // 直接在畫面上拖曳移動選取的片段，滾輪縮放。
-    let response = ui.interact(rect, ui.scope_id().with("canvas"), Sense::drag());
-    let playhead = app.playhead;
-    if let Some(id) = app.selected.primary().filter(|&id| app.editable(id)) {
-        if let Some(clip) = app.project.clip_mut(id).filter(|c| c.content.is_visual() && c.contains(playhead)) {
-            let local = playhead - clip.start;
-            let d = response.drag_delta();
-            if d != egui::Vec2::ZERO {
-                let t = &mut clip.transform;
-                let x = t.x.at(local) + (d.x / rect.width()) as f64;
-                let y = t.y.at(local) + (d.y / rect.height()) as f64;
-                t.x.edit(local, x);
-                t.y.edit(local, y);
-            }
-            if response.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
-                let wheel = ui.input(|i| i.smooth_scroll_delta().y);
-                if wheel != 0.0 {
-                    let s = clip.transform.scale.at(local) * (wheel as f64 * 0.002).exp();
-                    clip.transform.scale.edit(local, s.clamp(0.01, 10.0));
-                }
-            }
-        }
+    // 預設不可移動，避免誤拖；開啟移動模式才處理拖曳與滾輪。
+    if app.move_mode {
+        super::canvas::move_mode(app, ui, rect);
     }
     if let Some(e) = app.preview.errors.first() {
         ui.painter().text(

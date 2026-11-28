@@ -16,6 +16,7 @@ pub mod script;
 pub mod srt;
 pub mod task;
 pub mod text;
+pub mod transition;
 pub mod tts;
 
 pub use project::{Clip, Content, Project, Track, TrackKind};

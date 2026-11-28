@@ -56,6 +56,7 @@ fn rail_items(app: &mut App, ui: &mut egui::Ui) {
     for (tab, icon, label) in [
         (Tab::Media, Icon::Film, "媒體"),
         (Tab::Effects, Icon::Sparkle, "特效"),
+        (Tab::Transitions, Icon::Transition, "轉場"),
         (Tab::Text, Icon::Type, "標題"),
         (Tab::Download, Icon::Download, "下載"),
         (Tab::Subtitle, Icon::Captions, "字幕"),

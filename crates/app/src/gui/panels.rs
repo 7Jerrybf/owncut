@@ -1,13 +1,13 @@
 //! 左側功能面板與匯出視窗。
 
 use super::icons::{self, Icon};
+use super::library::{self, Library};
 use super::selection::Selection;
 use super::theme;
 use super::{App, JOB_DOWNLOAD, JOB_EXPORT, JOB_TTS};
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use owncut_core::ai::subtitles;
 use owncut_core::anim::Transition;
-use owncut_core::effects::EffectKind;
 use owncut_core::export::{Codec, ExportSettings, PRESETS, size_for};
 use owncut_core::ops::{self, TitleStyle};
 use owncut_core::tts::Voice;
@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 pub enum Tab {
     Media,
     Effects,
+    Transitions,
     Text,
     Download,
     Subtitle,
@@ -29,6 +30,7 @@ pub struct Panels {
     pub tab: Tab,
     pub media: Vec<PathBuf>,
     pub media_selected: Selection<PathBuf>,
+    pub library: Library,
     pub url: String,
     pub download_dir: PathBuf,
     pub download_options: download::Options,
@@ -53,6 +55,7 @@ impl Default for Panels {
             tab: Tab::Media,
             media: Vec::new(),
             media_selected: Default::default(),
+            library: Default::default(),
             url: String::new(),
             download_dir: download::default_dir(),
             download_options: Default::default(),
@@ -87,6 +90,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let title = match app.panels.tab {
         Tab::Media => "媒體庫",
         Tab::Effects => "特效",
+        Tab::Transitions => "轉場",
         Tab::Text => "標題與圖形",
         Tab::Download => "網址下載",
         Tab::Subtitle => "字幕",
@@ -94,9 +98,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     };
     ui.heading(title);
     ui.add_space(4.0);
+    // 預覽與參數固定在上方，清單在下方捲動。
+    match app.panels.tab {
+        Tab::Effects => library::effect_detail(app, ui),
+        Tab::Transitions => library::transition_detail(app, ui),
+        _ => {}
+    }
     egui::ScrollArea::vertical().id_salt("panel").auto_shrink([false, false]).show(ui, |ui| match app.panels.tab {
         Tab::Media => media(app, ui),
-        Tab::Effects => effects(app, ui),
+        Tab::Effects => library::effect_list(app, ui),
+        Tab::Transitions => library::transition_list(app, ui),
         Tab::Text => titles(app, ui),
         Tab::Download => downloads(app, ui),
         Tab::Subtitle => subtitle_panel(app, ui),
@@ -260,57 +271,6 @@ fn media(app: &mut App, ui: &mut egui::Ui) {
             remove_media(app, &targets);
         }
     }
-}
-
-/// 特效清單：拖到時間軸片段上套用。
-fn effects(app: &mut App, ui: &mut egui::Ui) {
-    hint(ui, "把特效拖到時間軸的片段上套用；按兩下套用到選取的片段。已套用的特效在右側屬性面板調整。");
-    ui.add_space(4.0);
-    let gap = ui.spacing().item_spacing.x;
-    let columns = ((ui.available_width() + gap) / (104.0 + gap)).floor().max(1.0);
-    let width = ((ui.available_width() - gap * (columns - 1.0)) / columns).floor();
-    ui.horizontal_wrapped(|ui| {
-        for kind in EffectKind::ALL {
-            let (rect, response) = ui.allocate_exact_size(vec2(width, 64.0), Sense::click_and_drag());
-            let hovered = response.hovered() || response.dragged();
-            let (fill, border) = if hovered { (theme::CARD, theme::ACCENT) } else { (theme::BG, theme::BORDER) };
-            ui.painter().rect_filled(rect, 8.0, fill);
-            ui.painter().rect_stroke(rect, 8.0, Stroke::new(1.5, border), StrokeKind::Inside);
-            icons::image(Icon::Sparkle, 20.0)
-                .tint(if hovered { theme::ACCENT } else { theme::MUTED })
-                .paint_at(ui, Rect::from_center_size(pos2(rect.center().x, rect.top() + 21.0), vec2(20.0, 20.0)));
-            ui.painter().text(
-                pos2(rect.center().x, rect.bottom() - 17.0),
-                Align2::CENTER_CENTER,
-                kind.label(),
-                FontId::proportional(14.5),
-                theme::TEXT,
-            );
-            response.dnd_set_drag_payload(kind);
-            if response.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-            }
-            if response.double_clicked() {
-                app.apply_effect(kind, None);
-            }
-        }
-    });
-}
-
-/// 拖曳特效時跟著游標的提示。
-pub fn drag_preview(ctx: &egui::Context) {
-    let Some(kind) = egui::DragAndDrop::payload::<EffectKind>(ctx) else { return };
-    let Some(pointer) = ctx.pointer_interact_pos() else { return };
-    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-    egui::Area::new(egui::Id::unique("effect_drag"))
-        .order(egui::Order::Tooltip)
-        .fixed_pos(pointer + vec2(14.0, 10.0))
-        .interactable(false)
-        .show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.add(egui::Label::new(format!("特效：{}", kind.label())).extend());
-            });
-        });
 }
 
 fn titles(app: &mut App, ui: &mut egui::Ui) {

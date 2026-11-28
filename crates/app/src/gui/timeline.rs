@@ -5,8 +5,9 @@ use super::theme;
 use super::thumbs::{PEAKS_PER_SECOND, Thumbs};
 use super::App;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
-use owncut_core::effects::EffectKind;
-use owncut_core::{Clip, Content, Project, TrackKind};
+use owncut_core::effects::Effect;
+use owncut_core::transition::ClipTransition;
+use owncut_core::{Clip, Content, Project, Track, TrackKind};
 
 pub const HEADER_W: f32 = 176.0;
 pub const VIDEO_ROW_H: f32 = 64.0;
@@ -431,6 +432,54 @@ fn move_selection(project: &mut Project, ids: &[u64], grabbed: u64, target: Opti
     }
 }
 
+/// 轉場拖到片段上時要放在哪個交界：左半部是本段開頭，右半部是下一段開頭。
+/// 回傳 (套用的片段, 交界時間)。
+fn junction_for(track: &Track, clip: &Clip, right_half: bool) -> Option<(u64, f64)> {
+    let own = track.previous_adjacent(clip).map(|_| (clip.id, clip.start));
+    let next = track
+        .clips
+        .iter()
+        .find(|c| track.previous_adjacent(c).is_some_and(|p| p.id == clip.id))
+        .map(|c| (c.id, c.start));
+    if right_half { next.or(own) } else { own.or(next) }
+}
+
+/// 交界上的轉場標記。回傳 (被點選的片段, 要移除轉場的片段)。
+fn transition_markers(
+    ui: &mut egui::Ui,
+    track: &Track,
+    lane: Rect,
+    x_of: &dyn Fn(f64) -> f32,
+    clicked: &mut Option<u64>,
+    removed: &mut Option<u64>,
+) {
+    let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
+    for clip in &track.clips {
+        let (Some(t), Some((from, to))) = (clip.transition, track.transition_span(clip)) else { continue };
+        let span = Rect::from_min_max(pos2(x_of(from), lane.bottom() - 11.0), pos2(x_of(to), lane.bottom() - 3.0));
+        painter.rect_filled(span, 3.0, Color32::from_white_alpha(120));
+        let mark = Rect::from_center_size(pos2(x_of(clip.start), lane.center().y + 5.0), vec2(22.0, 22.0));
+        if !lane.contains(mark.center()) {
+            continue;
+        }
+        let response = ui.interact(mark, ui.scope_id().with(("transition", clip.id)), Sense::click());
+        let fill = if response.hovered() { theme::ACCENT } else { Color32::from_black_alpha(215) };
+        painter.rect_filled(mark, 5.0, fill);
+        painter.rect_stroke(mark, 5.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
+        icons::image(Icon::Transition, 15.0).tint(Color32::WHITE).paint_at(ui, mark.shrink(3.5));
+        if response.clicked() {
+            *clicked = Some(clip.id);
+        }
+        let tip = format!("{}　{:.1} 秒（點擊編輯、右鍵移除）", t.kind.label(), to - from);
+        response.on_hover_text(tip).context_menu(|ui| {
+            if ui.add_enabled(!track.locked, icons::labeled(Icon::Trash, "移除轉場")).clicked() {
+                *removed = Some(clip.id);
+                ui.close();
+            }
+        });
+    }
+}
+
 /// 完全落在指定範圍內的軌道標頭小按鈕。
 fn header_button(ui: &mut egui::Ui, rect: Rect, id: egui::Id, icon: Icon, color: Color32, on: bool, enabled: bool, tip: &str) -> bool {
     let response = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
@@ -463,9 +512,13 @@ fn tracks(
     let mut clicked = None;
     let mut started: Option<(u64, DragMode, f64)> = None;
     let mut dropped = None;
+    let mut dropped_transition = None;
+    let mut marker_clicked = None;
+    let mut marker_removed = None;
     let pps = app.view.pixels_per_second;
     let modifiers = ui.input(|i| i.modifiers);
-    let dragging_effect = egui::DragAndDrop::has_payload_of_type::<EffectKind>(ui.ctx());
+    let dragging_effect = egui::DragAndDrop::has_payload_of_type::<Effect>(ui.ctx());
+    let dragging_transition = egui::DragAndDrop::has_payload_of_type::<ClipTransition>(ui.ctx());
 
     // 畫面上方 = 較上層。
     for index in (0..count).rev() {
@@ -580,14 +633,34 @@ fn tracks(
                 }
             };
             if dragging_effect {
-                if response.dnd_hover_payload::<EffectKind>().is_some() {
+                if response.dnd_hover_payload::<Effect>().is_some() {
                     let ok = clip.content.is_visual() && !track.locked;
                     let color = if ok { theme::ACCENT } else { theme::DANGER };
                     painter.rect_filled(rect, 6.0, color.gamma_multiply(0.25));
                     painter.rect_stroke(rect, 6.0, Stroke::new(3.0, color), StrokeKind::Inside);
                 }
-                if let Some(kind) = response.dnd_release_payload::<EffectKind>() {
-                    dropped = Some((*kind, clip.id));
+                if let Some(effect) = response.dnd_release_payload::<Effect>() {
+                    dropped = Some(((*effect).clone(), clip.id));
+                }
+                continue;
+            }
+            if dragging_transition {
+                let right = ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| p.x > rect.center().x);
+                let junction = junction_for(track, clip, right).filter(|_| is_video && !track.locked);
+                if response.dnd_hover_payload::<ClipTransition>().is_some() {
+                    match junction {
+                        Some((_, time)) => {
+                            let bar = Rect::from_center_size(pos2(x_of(time), row.center().y), vec2(8.0, height));
+                            painter.rect_filled(bar, 3.0, theme::ACCENT);
+                        }
+                        None => {
+                            painter.rect_stroke(rect, 6.0, Stroke::new(3.0, theme::DANGER), StrokeKind::Inside);
+                        }
+                    }
+                }
+                if let Some(t) = response.dnd_release_payload::<ClipTransition>() {
+                    // 沒有交界時仍交給套用流程，由它說明原因。
+                    dropped_transition = Some((*t, junction.map_or(clip.id, |j| j.0)));
                 }
                 continue;
             }
@@ -607,6 +680,17 @@ fn tracks(
                 started = Some((clip.id, edge(press), t_of(press.x) - clip.start));
             }
         }
+        if !dragging_effect && !dragging_transition {
+            let track = &app.project.tracks[index];
+            transition_markers(ui, track, lane, x_of, &mut marker_clicked, &mut marker_removed);
+        }
+    }
+
+    if let Some(id) = marker_clicked {
+        app.selected.set(id);
+    }
+    if let Some(c) = marker_removed.and_then(|id| app.project.clip_mut(id)) {
+        c.transition = None;
     }
 
     if let Some(id) = clicked {
@@ -665,8 +749,11 @@ fn tracks(
         }
     }
 
-    if let Some((kind, id)) = dropped {
-        app.apply_effect(kind, Some(id));
+    if let Some((effect, id)) = dropped {
+        app.apply_effect(effect, Some(id));
+    }
+    if let Some((transition, id)) = dropped_transition {
+        app.apply_transition(transition, Some(id));
     }
     if let Some((a, b)) = swap {
         app.project.tracks.swap(a, b);

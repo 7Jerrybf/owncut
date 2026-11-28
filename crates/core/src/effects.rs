@@ -99,6 +99,11 @@ impl EffectKind {
         Self::ALL.into_iter().find(|k| k.key() == key)
     }
 
+    /// 只有開／關兩種狀態的特效（強度過半即生效）。
+    pub fn is_toggle(self) -> bool {
+        matches!(self, EffectKind::Mirror | EffectKind::Flip)
+    }
+
     /// (最小值, 最大值, 預設值)
     pub fn range(self) -> (f64, f64, f64) {
         match self {

@@ -10,6 +10,7 @@ use owncut_core::ai::matting::MatteModel;
 use owncut_core::anim::{Animated, Easing, LoopAnim, Transition};
 use owncut_core::effects::EffectKind;
 use owncut_core::project::TextStyle;
+use owncut_core::transition::{ClipTransition, MAX_LENGTH, MIN_LENGTH, TransitionKind};
 use owncut_core::{Clip, Content, TrackKind};
 
 /// 不帶底框的小圖示按鈕。
@@ -169,12 +170,49 @@ fn effect_section(ui: &mut egui::Ui, clip: &mut Clip, local: f64, browse: &mut b
                 }
             });
         });
-        let (lo, hi, _) = e.kind.range();
-        ui.push_id(e.kind.key(), |ui| animated_row(ui, "強度", &mut e.amount, local, lo..=hi, (hi - lo) / 200.0));
+        if e.kind.is_toggle() {
+            continue;
+        }
+        let (lo, hi, default) = e.kind.range();
+        ui.push_id(e.kind.key(), |ui| {
+            ui.horizontal(|ui| {
+                let mut v = e.amount.at(local);
+                ui.spacing_mut().slider_width = (ui.available_width() - 60.0).max(80.0);
+                if ui.add(Slider::new(&mut v, lo..=hi).show_value(false)).changed() {
+                    e.amount.edit(local, v);
+                }
+                if ui.small_button("重設").clicked() {
+                    e.amount.edit(local, default);
+                }
+            });
+            animated_row(ui, "強度", &mut e.amount, local, lo..=hi, (hi - lo) / 200.0);
+        });
     }
     if let Some(i) = remove {
         clip.effects.remove(i);
     }
+}
+
+fn transition_section(ui: &mut egui::Ui, slot: &mut Option<ClipTransition>, joined: bool, browse: &mut bool) {
+    let Some(t) = slot else { return };
+    if !joined {
+        ui.colored_label(theme::WARNING, "前面沒有緊鄰的片段，轉場暫時不會出現");
+    }
+    egui::ComboBox::from_id_salt("transition_kind").selected_text(t.kind.label()).show_ui(ui, |ui| {
+        for k in TransitionKind::ALL {
+            ui.selectable_value(&mut t.kind, k, k.label());
+        }
+    });
+    ui.add(Slider::new(&mut t.duration, MIN_LENGTH..=MAX_LENGTH).text("秒"));
+    ui.weak("以兩段交界為中心；長度不會超過較短的片段。");
+    ui.horizontal(|ui| {
+        if ui.add(icons::labeled(Icon::Transition, "瀏覽轉場")).clicked() {
+            *browse = true;
+        }
+        if ui.add(icons::labeled(Icon::Trash, "移除")).clicked() {
+            *slot = None;
+        }
+    });
 }
 
 /// 可收合的屬性分組卡片。
@@ -247,6 +285,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let playhead = app.playhead;
     let mut action = None;
     let mut browse = false;
+    let mut browse_transitions = false;
+    let joined = app.project.find(id).is_some_and(|(t, c)| {
+        let track = &app.project.tracks[t];
+        track.previous_adjacent(&track.clips[c]).is_some()
+    });
     let busy_matte = app.jobs.is_running(super::JOB_MATTE);
     let busy_separate = app.jobs.is_running(super::JOB_SEPARATE);
     let busy_subtitle = app.jobs.is_running(super::JOB_SUBTITLE);
@@ -300,6 +343,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     if clip.content.is_visual() {
+        if clip.transition.is_some() {
+            section(ui, "轉場（進入本片段）", true, |ui| {
+                transition_section(ui, &mut clip.transition, joined, &mut browse_transitions)
+            });
+        }
         section(ui, "位置與變形", true, |ui| {
             let t = &mut clip.transform;
             animated_row(ui, "水平", &mut t.x, local, -3.0..=3.0, 0.002);
@@ -360,6 +408,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     app.panels.use_gpu = gpu;
     if browse {
         app.panels.tab = Tab::Effects;
+    }
+    if browse_transitions {
+        app.panels.tab = Tab::Transitions;
     }
     if let Some(end) = new_duration {
         app.project.trim_end(id, end);

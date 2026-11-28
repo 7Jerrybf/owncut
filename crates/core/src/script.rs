@@ -4,6 +4,7 @@
 use crate::ai::{matting, separate, subtitles};
 use crate::anim::{Easing, LoopAnim, Transition};
 use crate::effects::{Effect, EffectKind};
+use crate::transition::{self, ClipTransition, TransitionKind};
 use crate::export::{self, Codec, ExportSettings};
 use crate::ops::{self, TitleStyle};
 use crate::project::{Clip, Content, Project, TrackKind};
@@ -163,6 +164,26 @@ impl Host {
             }
             Ok(())
         })
+    }
+
+    /// 在片段開頭加上與前一段之間的轉場；名稱 `none` 表示移除。
+    fn transition(&self, id: i64, name: &str, seconds: Option<f64>) -> Result<()> {
+        let value = if name == "none" {
+            None
+        } else {
+            let kind = TransitionKind::from_key(name).with_context(|| format!("未知轉場：{name}"))?;
+            let seconds = seconds.unwrap_or(transition::DEFAULT_LENGTH);
+            Some(ClipTransition { kind, duration: seconds.clamp(transition::MIN_LENGTH, transition::MAX_LENGTH) })
+        };
+        let clip_id = id_of(id)?;
+        let mut p = self.project();
+        let (t, c) = p.find(clip_id).with_context(|| format!("找不到片段 {id}"))?;
+        let track = &p.tracks[t];
+        if value.is_some() && track.previous_adjacent(&track.clips[c]).is_none() {
+            bail!("片段 {id} 前面沒有緊鄰的片段，無法加轉場");
+        }
+        p.tracks[t].clips[c].transition = value;
+        Ok(())
     }
 
     fn animate(&self, id: i64, name: &str, seconds: f64, slot: u8) -> Result<()> {
@@ -368,6 +389,10 @@ fn build_engine(host: &Host) -> Engine {
     register!(engine, host, "effect", |h, id: i64, name: &str| -> () { h.effect(id, name, None) });
     register!(engine, host, "effect", |h, id: i64, name: &str, amount: Dynamic| -> () {
         h.effect(id, name, Some(num(&amount)?))
+    });
+    register!(engine, host, "transition", |h, id: i64, name: &str| -> () { h.transition(id, name, None) });
+    register!(engine, host, "transition", |h, id: i64, name: &str, secs: Dynamic| -> () {
+        h.transition(id, name, Some(num(&secs)?))
     });
     register!(engine, host, "animate_in", |h, id: i64, name: &str, secs: Dynamic| -> () {
         h.animate(id, name, num(&secs)?, 0)

@@ -130,7 +130,7 @@ fn every_panel_renders_for_every_clip_kind() {
     }
     let before = app.project.clone();
     app.panels.export_open = true;
-    for tab in [Tab::Media, Tab::Effects, Tab::Text, Tab::Download, Tab::Subtitle, Tab::Speech] {
+    for tab in [Tab::Media, Tab::Effects, Tab::Transitions, Tab::Text, Tab::Download, Tab::Subtitle, Tab::Speech] {
         app.panels.tab = tab;
         for &id in &ids {
             match id {
@@ -310,7 +310,7 @@ fn dragging_an_effect_from_the_panel_applies_it() {
             show(&mut app, vec![Event::PointerMoved(p)]);
             show(&mut app, vec![button(p, true)]);
             show(&mut app, vec![Event::PointerMoved(p + vec2(30.0, 0.0))]);
-            let found = egui::DragAndDrop::has_payload_of_type::<owncut_core::effects::EffectKind>(&ctx);
+            let found = egui::DragAndDrop::has_payload_of_type::<owncut_core::effects::Effect>(&ctx);
             show(&mut app, vec![button(p + vec2(30.0, 0.0), false)]);
             show(&mut app, vec![]);
             found
@@ -334,14 +334,14 @@ fn dragging_an_effect_from_the_panel_applies_it() {
 
 #[test]
 fn effects_skip_audio_and_do_not_duplicate() {
-    use owncut_core::effects::EffectKind;
+    use owncut_core::effects::{Effect, EffectKind};
     let mut app = App::new(egui::Context::default());
     let picture = add_solid(&mut app, 0.0);
     let content = Content::Audio { path: "a.wav".into(), source_duration: 9.0 };
     let sound = app.project.add_clip(Clip::new("a", content, 0.0, 4.0));
     app.selected.replace(vec![picture, sound]);
-    app.apply_effect(EffectKind::Blur, None);
-    app.apply_effect(EffectKind::Blur, None);
+    app.apply_effect(Effect::new(EffectKind::Blur), None);
+    app.apply_effect(Effect::new(EffectKind::Blur), None);
     assert_eq!(app.project.clip(picture).unwrap().effects.len(), 1);
     assert!(app.project.clip(sound).unwrap().effects.is_empty());
 }
@@ -355,4 +355,93 @@ fn duplicating_a_group_keeps_its_layout() {
     app.duplicate_selected();
     let starts: Vec<f64> = app.selected.items().iter().map(|&id| app.project.clip(id).unwrap().start).collect();
     assert_eq!(starts, [5.0, 8.0]);
+}
+
+#[test]
+fn preview_only_moves_clips_in_move_mode() {
+    let ctx = egui::Context::default();
+    egui_extras::install_image_loaders(&ctx);
+    theme::apply(&ctx);
+    let mut app = App::new(ctx.clone());
+    let id = add_solid(&mut app, 0.0);
+    app.selected.set(id);
+    let show = |app: &mut App, events: Vec<Event>| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0))),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| transport::show(app, ui));
+        output.textures_delta.clear();
+    };
+    let drag = |app: &mut App| {
+        let from = pos2(300.0, 150.0);
+        show(app, vec![Event::PointerMoved(from)]);
+        show(app, vec![button(from, true)]);
+        for i in 1..=5 {
+            show(app, vec![Event::PointerMoved(from + vec2(20.0 * i as f32, 0.0))]);
+        }
+        show(app, vec![button(from + vec2(100.0, 0.0), false)]);
+        show(app, vec![]);
+    };
+    show(&mut app, vec![]);
+    let before = app.project.clone();
+    drag(&mut app);
+    assert_eq!(app.project, before, "預設不可移動");
+    app.move_mode = true;
+    drag(&mut app);
+    let x = app.project.clip(id).unwrap().transform.x.value;
+    assert!(x > 0.1 && x < 0.3, "x = {x}");
+}
+
+#[test]
+fn reapplying_an_effect_updates_its_parameters() {
+    use owncut_core::effects::EffectKind;
+    let mut app = App::new(egui::Context::default());
+    let id = add_solid(&mut app, 0.0);
+    app.selected.set(id);
+    let mut draft = app.panels.library.draft(EffectKind::Blur).clone();
+    app.apply_effect(draft.clone(), None);
+    draft.amount.value = 0.9;
+    app.apply_effect(draft.clone(), None);
+    assert_eq!(app.project.clip(id).unwrap().effects, [draft.clone()]);
+    // 有關鍵影格時保留動畫。
+    app.project.clip_mut(id).unwrap().effects[0].amount.set_key(0.0, 0.2, Default::default());
+    app.apply_effect(draft, None);
+    assert!(app.project.clip(id).unwrap().effects[0].amount.is_animated());
+}
+
+#[test]
+fn transitions_need_a_junction() {
+    use owncut_core::transition::{ClipTransition, TransitionKind};
+    let mut app = App::new(egui::Context::default());
+    let first = add_solid(&mut app, 0.0);
+    let second = add_solid(&mut app, 2.0);
+    let apart = add_solid(&mut app, 9.0);
+    let wipe = ClipTransition::new(TransitionKind::WipeLeft);
+    app.apply_transition(wipe, Some(first));
+    app.apply_transition(wipe, Some(apart));
+    assert!(app.project.clips().all(|c| c.transition.is_none()));
+    app.apply_transition_everywhere(wipe);
+    assert_eq!(app.project.clip(second).unwrap().transition, Some(wipe));
+    assert_eq!(app.project.clips().filter(|c| c.transition.is_some()).count(), 1);
+}
+
+#[test]
+fn dropping_a_transition_near_a_cut_applies_it_to_the_later_clip() {
+    use owncut_core::transition::{ClipTransition, TransitionKind};
+    let (ctx, mut app, first, y) = setup();
+    let second = add_solid(&mut app, 4.0);
+    frame(&ctx, &mut app, vec![]);
+    // 放在前一段的右半部，應套到後一段開頭。
+    let from = pos2(x_at(12.0), y);
+    let to = pos2(x_at(3.5), y);
+    frame(&ctx, &mut app, vec![Event::PointerMoved(from)]);
+    frame(&ctx, &mut app, vec![button(from, true)]);
+    egui::DragAndDrop::set_payload(&ctx, ClipTransition::new(TransitionKind::Circle));
+    frame(&ctx, &mut app, vec![Event::PointerMoved(to)]);
+    frame(&ctx, &mut app, vec![button(to, false)]);
+    frame(&ctx, &mut app, vec![]);
+    assert!(app.project.clip(first).unwrap().transition.is_none());
+    assert_eq!(app.project.clip(second).unwrap().transition.map(|t| t.kind), Some(TransitionKind::Circle));
 }

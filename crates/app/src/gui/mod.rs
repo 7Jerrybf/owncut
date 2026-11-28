@@ -1,9 +1,11 @@
 //! 圖形介面主程式：版面、快捷鍵、復原重做、背景工作。
 
+mod canvas;
 mod chrome;
 mod icons;
 mod inspector;
 mod jobs;
+mod library;
 mod panels;
 mod player;
 mod preview;
@@ -23,8 +25,9 @@ use owncut_core::ai::matting::{self, MatteModel};
 use owncut_core::ai::{separate, subtitles};
 use owncut_core::audio::AudioCache;
 use owncut_core::export::{self, ExportSettings};
-use owncut_core::effects::{Effect, EffectKind};
-use owncut_core::{Clip, Project, download, ops, tts};
+use owncut_core::effects::Effect;
+use owncut_core::transition::ClipTransition;
+use owncut_core::{Clip, Project, TrackKind, download, ops, tts};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -54,6 +57,9 @@ pub struct App {
     preview_quality: u32,
     thumbs: thumbs::Thumbs,
     view: timeline::View,
+    /// 開啟後才能在預覽畫面拖曳、縮放片段。
+    move_mode: bool,
+    move_drag: Option<canvas::MoveDrag>,
     panels: panels::Panels,
     jobs: Jobs,
     message: Option<(String, bool)>,
@@ -119,6 +125,8 @@ impl App {
             preview: preview::Preview::new(ctx),
             preview_quality: 540,
             view: Default::default(),
+            move_mode: false,
+            move_drag: None,
             panels: Default::default(),
             jobs: Default::default(),
             message: None,
@@ -230,36 +238,78 @@ impl App {
         self.selected.replace(copies);
     }
 
-    /// 套用特效到片段。目標在多選之中時，整組一起套用。
-    fn apply_effect(&mut self, kind: EffectKind, target: Option<u64>) {
+    /// 套用特效到片段。目標在多選之中時，整組一起套用；已有同一特效則更新參數。
+    fn apply_effect(&mut self, effect: Effect, target: Option<u64>) {
         if let Some(id) = target.filter(|id| !self.selected.contains(id)) {
             self.selected.set(id);
         }
-        let (mut applied, mut present, mut skipped) = (0, 0, 0);
+        let (mut applied, mut updated, mut present, mut skipped) = (0, 0, 0, 0);
         for id in self.selected.items().to_vec() {
             let editable = self.editable(id);
             match self.project.clip_mut(id) {
                 Some(c) if editable && c.content.is_visual() => {
-                    if c.effects.iter().any(|e| e.kind == kind) {
-                        present += 1;
-                    } else {
-                        c.effects.push(Effect::new(kind));
-                        applied += 1;
+                    match c.effects.iter_mut().find(|e| e.kind == effect.kind) {
+                        None => {
+                            c.effects.push(effect.clone());
+                            applied += 1;
+                        }
+                        // 有關鍵影格的特效不覆蓋，以免毀掉動畫。
+                        Some(e) if !e.amount.is_animated() && *e != effect => {
+                            *e = effect.clone();
+                            updated += 1;
+                        }
+                        Some(_) => present += 1,
                     }
                 }
                 _ => skipped += 1,
             }
         }
-        let name = kind.label();
-        if applied > 0 {
+        let name = effect.kind.label();
+        if applied + updated > 0 {
             let note = if skipped > 0 { format!("（略過 {skipped} 個音訊或鎖定的片段）") } else { String::new() };
-            self.status(format!("已套用「{name}」到 {applied} 個片段{note}"));
+            self.status(format!("已套用「{name}」到 {} 個片段{note}", applied + updated));
         } else if present > 0 {
             self.status(format!("片段已經有「{name}」特效"));
         } else if skipped > 0 {
             self.error("音訊或鎖定軌道上的片段無法套用特效");
         } else {
             self.error("請先選取片段，或把特效拖到時間軸的片段上");
+        }
+    }
+
+    /// 在片段開頭加上轉場。目標在多選之中時，整組一起套用。
+    fn apply_transition(&mut self, transition: ClipTransition, target: Option<u64>) {
+        if let Some(id) = target.filter(|id| !self.selected.contains(id)) {
+            self.selected.set(id);
+        }
+        let ids = self.selected.items().to_vec();
+        self.set_transitions(transition, &ids);
+    }
+
+    fn apply_transition_everywhere(&mut self, transition: ClipTransition) {
+        let ids: Vec<u64> = self.project.clips().map(|c| c.id).collect();
+        self.set_transitions(transition, &ids);
+    }
+
+    /// 片段是否可以加轉場：未鎖定的影像軌，且前面緊接著另一段。
+    fn has_junction(&self, id: u64) -> bool {
+        self.project.find(id).is_some_and(|(t, c)| {
+            let track = &self.project.tracks[t];
+            track.kind == TrackKind::Video && !track.locked && track.previous_adjacent(&track.clips[c]).is_some()
+        })
+    }
+
+    fn set_transitions(&mut self, transition: ClipTransition, ids: &[u64]) {
+        let targets: Vec<u64> = ids.iter().copied().filter(|&id| self.has_junction(id)).collect();
+        for &id in &targets {
+            if let Some(c) = self.project.clip_mut(id) {
+                c.transition = Some(transition);
+            }
+        }
+        if targets.is_empty() {
+            self.error("轉場需要加在兩段緊鄰畫面的交界（套在後面那一段），請先讓片段首尾相接");
+        } else {
+            self.status(format!("已在 {} 個交界加入「{}」轉場", targets.len(), transition.kind.label()));
         }
     }
 
@@ -617,7 +667,7 @@ impl App {
                     .show(ui, |ui| inspector::show(self, ui));
             });
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| transport::show(self, ui));
-        panels::drag_preview(ui.ctx());
+        library::drag_preview(ui.ctx());
     }
 }
 

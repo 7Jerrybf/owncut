@@ -2,6 +2,7 @@
 
 use crate::anim::{Animated, Animations};
 use crate::effects::Effect;
+use crate::transition::ClipTransition;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -149,6 +150,9 @@ pub struct Clip {
     /// 標記為字幕，可匯出成 SRT。
     #[serde(default)]
     pub is_subtitle: bool,
+    /// 從同軌前一個相鄰片段進入本片段的轉場。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<ClipTransition>,
 }
 
 fn one() -> f64 {
@@ -178,6 +182,7 @@ impl Clip {
             fade_out: 0.0,
             matte: None,
             is_subtitle: false,
+            transition: None,
         }
     }
 
@@ -448,6 +453,7 @@ impl Project {
         left.fade_out = 0.0;
         right.animations.enter = Default::default();
         right.fade_in = 0.0;
+        right.transition = None;
         right.id = self.new_id();
         let right_id = right.id;
         self.tracks[t].clips[c] = left;
