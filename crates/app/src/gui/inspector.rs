@@ -10,7 +10,9 @@ use owncut_core::ai::matting::MatteModel;
 use owncut_core::anim::{Animated, Easing, LoopAnim, Transition};
 use owncut_core::effects::EffectKind;
 use owncut_core::project::TextStyle;
-use owncut_core::transition::{ClipTransition, MAX_LENGTH, MIN_LENGTH, TransitionKind};
+use owncut_core::transition::{
+    ClipTransition, DEFAULT_SOFTNESS, MAX_HOLD, MAX_LENGTH, MAX_SOFTNESS, MIN_LENGTH, Param, TransitionKind,
+};
 use owncut_core::{Clip, Content, TrackKind};
 
 /// 不帶底框的小圖示按鈕。
@@ -193,26 +195,137 @@ fn effect_section(ui: &mut egui::Ui, clip: &mut Clip, local: f64, browse: &mut b
     }
 }
 
-fn transition_section(ui: &mut egui::Ui, slot: &mut Option<ClipTransition>, joined: bool, browse: &mut bool) {
-    let Some(t) = slot else { return };
+/// 轉場參數控制項，屬性面板與轉場面板共用。只列出這種轉場用得到的參數。
+pub fn transition_params(ui: &mut egui::Ui, t: &mut ClipTransition) {
+    ui.spacing_mut().slider_width = (ui.available_width() - 130.0).clamp(60.0, 160.0);
+    ui.add(Slider::new(&mut t.duration, MIN_LENGTH..=MAX_LENGTH).text("長度（秒）"));
+    let name = |e: Option<Easing>| e.map_or("自動", Easing::label);
+    ui.horizontal(|ui| {
+        ui.label("節奏");
+        egui::ComboBox::from_id_salt("transition_easing").selected_text(name(t.easing)).show_ui(ui, |ui| {
+            use Easing::*;
+            for e in [None, Some(Linear), Some(EaseIn), Some(EaseOut), Some(EaseInOut), Some(Bounce)] {
+                ui.selectable_value(&mut t.easing, e, name(e));
+            }
+        });
+    });
+    ui.add(Slider::new(&mut t.align, -1.0..=1.0).text("對齊"))
+        .on_hover_text("-1：在交界前完成　0：跨在交界中央　1：從交界開始");
+    let kind = t.kind;
+    for &param in kind.params() {
+        match param {
+            Param::Angle => {
+                let mut v = t.angle.unwrap_or(kind.default_angle());
+                if ui.add(Slider::new(&mut v, 0.0..=360.0).suffix("°").text("方向")).changed() {
+                    t.angle = Some(v);
+                }
+            }
+            Param::Softness => {
+                let mut v = t.softness.unwrap_or(DEFAULT_SOFTNESS);
+                if ui.add(Slider::new(&mut v, 0.0..=MAX_SOFTNESS).text("柔邊")).changed() {
+                    t.softness = Some(v);
+                }
+            }
+            Param::Center => {
+                let [mut x, mut y] = t.center.unwrap_or([0.5, 0.5]);
+                let a = ui.add(Slider::new(&mut x, 0.0..=1.0).text("中心水平"));
+                let b = ui.add(Slider::new(&mut y, 0.0..=1.0).text("中心垂直"));
+                if a.changed() || b.changed() {
+                    t.center = Some([x, y]);
+                }
+            }
+            Param::Strength => {
+                let (lo, hi, default) = kind.strength_range();
+                let mut v = t.strength.unwrap_or(default);
+                let label = if kind == TransitionKind::Blur { "模糊程度" } else { "起始大小" };
+                if ui.add(Slider::new(&mut v, lo..=hi).text(label)).changed() {
+                    t.strength = Some(v);
+                }
+            }
+            Param::Hold => {
+                let mut v = t.hold.unwrap_or(0.0);
+                if ui.add(Slider::new(&mut v, 0.0..=MAX_HOLD).text("停留比例")).on_hover_text("停在純色畫面的時間").changed() {
+                    t.hold = Some(v);
+                }
+            }
+            Param::Color => {
+                ui.horizontal(|ui| {
+                    let mut v = t.color.unwrap_or(kind.default_color());
+                    if ui.color_edit_button_srgb(&mut v).changed() {
+                        t.color = Some(v);
+                    }
+                    ui.label("顏色");
+                });
+            }
+            Param::Reverse => {
+                ui.checkbox(&mut t.reverse, "反向");
+            }
+        }
+    }
+    if ui.small_button("重設參數").clicked() {
+        *t = ClipTransition::new(kind);
+    }
+}
+
+/// 轉場區塊要求外層執行的動作。
+enum TransitionAction {
+    /// 把播放點移到轉場的指定進度。
+    Preview(f64),
+    Play,
+    Everywhere(ClipTransition),
+    Browse,
+}
+
+fn transition_section(
+    ui: &mut egui::Ui,
+    slot: &mut Option<ClipTransition>,
+    joined: bool,
+    progress: Option<f64>,
+) -> Option<TransitionAction> {
+    let Some(t) = slot else { return None };
+    let mut action = None;
+    let mut remove = false;
     if !joined {
         ui.colored_label(theme::WARNING, "前面沒有緊鄰的片段，轉場暫時不會出現");
     }
-    egui::ComboBox::from_id_salt("transition_kind").selected_text(t.kind.label()).show_ui(ui, |ui| {
-        for k in TransitionKind::ALL {
-            ui.selectable_value(&mut t.kind, k, k.label());
+    let mut kind = t.kind;
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt("transition_kind").selected_text(kind.label()).show_ui(ui, |ui| {
+            for k in TransitionKind::ALL {
+                ui.selectable_value(&mut kind, k, k.label());
+            }
+        });
+        if ui.add_enabled(joined, icons::labeled(Icon::Play, "播放轉場")).clicked() {
+            action = Some(TransitionAction::Play);
         }
     });
-    ui.add(Slider::new(&mut t.duration, MIN_LENGTH..=MAX_LENGTH).text("秒"));
-    ui.weak("以兩段交界為中心；長度不會超過較短的片段。");
-    ui.horizontal(|ui| {
+    t.set_kind(kind);
+    // 預覽控制放在參數上方，調整時不用捲動。
+    if let Some(mut p) = progress {
+        ui.spacing_mut().slider_width = (ui.available_width() - 130.0).clamp(60.0, 160.0);
+        let slider = Slider::new(&mut p, 0.0..=1.0).show_value(false).text("預覽位置");
+        if ui.add(slider).on_hover_text("拖曳查看轉場過程").changed() {
+            action = Some(TransitionAction::Preview(p));
+        }
+    }
+    ui.separator();
+    transition_params(ui, t);
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("套用到全部接點").on_hover_text("把目前的種類與參數套到所有交界").clicked() {
+            action = Some(TransitionAction::Everywhere(*t));
+        }
         if ui.add(icons::labeled(Icon::Transition, "瀏覽轉場")).clicked() {
-            *browse = true;
+            action = Some(TransitionAction::Browse);
         }
         if ui.add(icons::labeled(Icon::Trash, "移除")).clicked() {
-            *slot = None;
+            remove = true;
         }
     });
+    if remove {
+        *slot = None;
+    }
+    action
 }
 
 /// 可收合的屬性分組卡片。
@@ -245,6 +358,28 @@ fn multi_selection(app: &mut App, ui: &mut egui::Ui) {
             app.delete_selected(false);
         }
     });
+    let editable = app.editable_selection();
+    let shared = editable.iter().rev().find_map(|&id| app.project.clip(id).and_then(|c| c.transition));
+    if let Some(mut t) = shared {
+        let before = t;
+        section(ui, "轉場（套用到選取的轉場）", true, |ui| {
+            let mut kind = t.kind;
+            egui::ComboBox::from_id_salt("transition_kind_multi").selected_text(kind.label()).show_ui(ui, |ui| {
+                for k in TransitionKind::ALL {
+                    ui.selectable_value(&mut kind, k, k.label());
+                }
+            });
+            t.set_kind(kind);
+            transition_params(ui, &mut t);
+        });
+        if t != before {
+            for &id in &editable {
+                if let Some(c) = app.project.clip_mut(id).filter(|c| c.transition.is_some()) {
+                    c.transition = Some(t);
+                }
+            }
+        }
+    }
     theme::card(ui, |ui| {
         ui.label(egui::RichText::new("特效").strong());
         let ids = app.editable_selection();
@@ -285,11 +420,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let playhead = app.playhead;
     let mut action = None;
     let mut browse = false;
-    let mut browse_transitions = false;
-    let joined = app.project.find(id).is_some_and(|(t, c)| {
+    let mut transition_action = None;
+    let mut edit_next = None;
+    // 轉場時間範圍與下一段的轉場需要看整條軌道，先算好再借用片段。
+    let (joined, span, next) = app.project.find(id).map_or((false, None, None), |(t, c)| {
         let track = &app.project.tracks[t];
-        track.previous_adjacent(&track.clips[c]).is_some()
+        let clip = &track.clips[c];
+        let next = track
+            .clips
+            .iter()
+            .find(|n| n.transition.is_some() && track.previous_adjacent(n).is_some_and(|p| p.id == id));
+        (track.previous_adjacent(clip).is_some(), track.transition_span(clip), next.map(|n| n.id))
     });
+    let progress = span.map(|(from, to)| ((playhead - from) / (to - from)).clamp(0.0, 1.0));
     let busy_matte = app.jobs.is_running(super::JOB_MATTE);
     let busy_separate = app.jobs.is_running(super::JOB_SEPARATE);
     let busy_subtitle = app.jobs.is_running(super::JOB_SUBTITLE);
@@ -345,8 +488,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if clip.content.is_visual() {
         if clip.transition.is_some() {
             section(ui, "轉場（進入本片段）", true, |ui| {
-                transition_section(ui, &mut clip.transition, joined, &mut browse_transitions)
+                transition_action = transition_section(ui, &mut clip.transition, joined, progress);
             });
+        }
+        if let Some(next) = next {
+            if ui.add(icons::labeled(Icon::Transition, "編輯與下一段的轉場")).clicked() {
+                edit_next = Some(next);
+            }
         }
         section(ui, "位置與變形", true, |ui| {
             let t = &mut clip.transform;
@@ -409,8 +557,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if browse {
         app.panels.tab = Tab::Effects;
     }
-    if browse_transitions {
-        app.panels.tab = Tab::Transitions;
+    match (transition_action, span) {
+        (Some(TransitionAction::Preview(p)), Some((from, to))) => {
+            // 終點本身已經不算在轉場內，停在它前面一點。
+            app.seek(from + (to - from) * p.min(0.999));
+        }
+        (Some(TransitionAction::Play), Some((from, to))) => app.play_range(from - 0.5, to + 0.5),
+        (Some(TransitionAction::Everywhere(t)), _) => app.apply_transition_everywhere(t),
+        (Some(TransitionAction::Browse), _) => app.panels.tab = Tab::Transitions,
+        _ => {}
+    }
+    if let Some(next) = edit_next {
+        app.selected.set(next);
+        app.show_transition(next);
     }
     if let Some(end) = new_duration {
         app.project.trim_end(id, end);

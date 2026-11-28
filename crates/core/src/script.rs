@@ -4,7 +4,7 @@
 use crate::ai::{matting, separate, subtitles};
 use crate::anim::{Easing, LoopAnim, Transition};
 use crate::effects::{Effect, EffectKind};
-use crate::transition::{self, ClipTransition, TransitionKind};
+use crate::transition::{self, ClipTransition, Param, TransitionKind};
 use crate::export::{self, Codec, ExportSettings};
 use crate::ops::{self, TitleStyle};
 use crate::project::{Clip, Content, Project, TrackKind};
@@ -167,13 +167,16 @@ impl Host {
     }
 
     /// 在片段開頭加上與前一段之間的轉場；名稱 `none` 表示移除。
-    fn transition(&self, id: i64, name: &str, seconds: Option<f64>) -> Result<()> {
+    fn transition(&self, id: i64, name: &str, seconds: Option<f64>, extra: &Map) -> Result<()> {
         let value = if name == "none" {
             None
         } else {
             let kind = TransitionKind::from_key(name).with_context(|| format!("未知轉場：{name}"))?;
             let seconds = seconds.unwrap_or(transition::DEFAULT_LENGTH);
-            Some(ClipTransition { kind, duration: seconds.clamp(transition::MIN_LENGTH, transition::MAX_LENGTH) })
+            let mut value = ClipTransition::new(kind);
+            value.duration = seconds.clamp(transition::MIN_LENGTH, transition::MAX_LENGTH);
+            transition_params(&mut value, extra)?;
+            Some(value)
         };
         let clip_id = id_of(id)?;
         let mut p = self.project();
@@ -284,6 +287,66 @@ impl Host {
         }
         out
     }
+}
+
+/// 腳本的轉場參數：`#{ easing: "linear", align: 1, angle: 45, softness: 0.2 }`。
+fn transition_params(t: &mut ClipTransition, extra: &Map) -> Result<()> {
+    let (mut x, mut y) = (None, None);
+    for (key, value) in extra {
+        let key = key.as_str();
+        // 這種轉場用不到的參數直接報錯，避免設定了卻沒有效果。
+        let used = |p: Param| {
+            if t.kind.params().contains(&p) { Ok(()) } else { Err(anyhow!("轉場 {} 沒有參數 {key}", t.kind.key())) }
+        };
+        match key {
+            "align" => t.align = num(value)?.clamp(-1.0, 1.0),
+            "easing" => {
+                let name = value.clone().into_string().map_err(|_| anyhow!("easing 需為字串"))?;
+                let easing = Easing::ALL.into_iter().find(|e| e.key() == name);
+                t.easing = Some(easing.with_context(|| format!("未知緩動：{name}"))?);
+            }
+            "softness" => {
+                used(Param::Softness)?;
+                t.softness = Some(num(value)?.clamp(0.0, transition::MAX_SOFTNESS));
+            }
+            "angle" => {
+                used(Param::Angle)?;
+                t.angle = Some(num(value)?.rem_euclid(360.0));
+            }
+            "x" => {
+                used(Param::Center)?;
+                x = Some(num(value)?.clamp(0.0, 1.0));
+            }
+            "y" => {
+                used(Param::Center)?;
+                y = Some(num(value)?.clamp(0.0, 1.0));
+            }
+            "reverse" => {
+                used(Param::Reverse)?;
+                t.reverse = value.as_bool().map_err(|_| anyhow!("reverse 需為 true 或 false"))?;
+            }
+            "color" => {
+                used(Param::Color)?;
+                let text = value.clone().into_string().map_err(|_| anyhow!("color 需為字串"))?;
+                let [r, g, b, _] = parse_color(&text)?;
+                t.color = Some([r, g, b]);
+            }
+            "hold" => {
+                used(Param::Hold)?;
+                t.hold = Some(num(value)?.clamp(0.0, transition::MAX_HOLD));
+            }
+            "strength" => {
+                used(Param::Strength)?;
+                let (lo, hi, _) = t.kind.strength_range();
+                t.strength = Some(num(value)?.clamp(lo, hi));
+            }
+            other => bail!("未知的轉場參數：{other}"),
+        }
+    }
+    if x.is_some() || y.is_some() {
+        t.center = Some([x.unwrap_or(0.5), y.unwrap_or(0.5)]);
+    }
+    Ok(())
 }
 
 /// 腳本的語音選項：`#{ rate: 2, pitch: -5, pause: 0.5 }`。
@@ -405,9 +468,14 @@ fn build_engine(host: &Host) -> Engine {
     register!(engine, host, "effect", |h, id: i64, name: &str, amount: Dynamic| -> () {
         h.effect(id, name, Some(num(&amount)?))
     });
-    register!(engine, host, "transition", |h, id: i64, name: &str| -> () { h.transition(id, name, None) });
+    register!(engine, host, "transition", |h, id: i64, name: &str| -> () {
+        h.transition(id, name, None, &Map::new())
+    });
     register!(engine, host, "transition", |h, id: i64, name: &str, secs: Dynamic| -> () {
-        h.transition(id, name, Some(num(&secs)?))
+        h.transition(id, name, Some(num(&secs)?), &Map::new())
+    });
+    register!(engine, host, "transition", |h, id: i64, name: &str, secs: Dynamic, extra: Map| -> () {
+        h.transition(id, name, Some(num(&secs)?), &extra)
     });
     register!(engine, host, "animate_in", |h, id: i64, name: &str, secs: Dynamic| -> () {
         h.animate(id, name, num(&secs)?, 0)
@@ -517,6 +585,24 @@ mod tests {
         let p = run(EXAMPLE, Project::default(), Path::new("."), &Task::new(), |_| {}).unwrap();
         assert_eq!(p.clips().count(), 2);
         assert_eq!(p.duration(), 4.0);
+    }
+
+    #[test]
+    fn transition_parameters_are_applied_and_checked() {
+        let setup = r##"
+            add_color("#ff0000", 0.0, 2.0);
+            let b = add_color("#0000ff", 2.0, 2.0);
+        "##;
+        let script = |call: &str| {
+            run(&format!("{setup}{call}"), Project::default(), Path::new("."), &Task::new(), |_| {})
+        };
+        let p = script(r#"transition(b, "circle", 1.0, #{ x: 0.2, reverse: true, easing: "linear", align: 3 });"#)
+            .unwrap();
+        let t = p.clips().find_map(|c| c.transition).unwrap();
+        assert_eq!(t.center, Some([0.2, 0.5]));
+        assert_eq!((t.reverse, t.easing, t.align), (true, Some(Easing::Linear), 1.0));
+        let e = script(r#"transition(b, "dissolve", 1.0, #{ angle: 90 });"#).unwrap_err();
+        assert!(e.to_string().contains("沒有參數 angle"), "{e}");
     }
 
     #[test]

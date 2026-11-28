@@ -28,7 +28,7 @@ cargo test
 - **多軌剪輯**：影像／音訊軌、匯入影片時影像與聲音分軌、多選批次操作、拖曳移動、跨軌、裁切、分割、波紋刪除、吸附、軌道靜音／隱藏／鎖定、變速（聲音不變調）、復原重做
 - **關鍵影格**：位置、縮放、旋轉、透明度、音量與每個特效強度；線性、漸快、漸慢、平滑、定格、回彈、彈跳
 - **動畫**：13 種入場／出場、7 種循環
-- **轉場**（左側「轉場」面板）：交叉溶接、淡入黑場、閃白、三向擦除、左／上推移、圓形展開、縮放進入、模糊過渡；加在兩段緊鄰畫面的交界
+- **轉場**（左側「轉場」面板）：交叉溶接、淡入黑場、閃白、三向擦除、左／上推移、圓形展開、縮放進入、模糊過渡；加在兩段緊鄰畫面的交界。套用後在右側面板調整長度、節奏、對齊，以及各轉場專屬的方向、柔邊、中心、顏色、停留、強度與反向，可拖曳預覽位置或試播；時間軸上拖曳轉場長條的兩端改長度、拖曳中間改位置
 - **特效**（左側「特效」面板即時預覽、調整參數、拖到片段套用）：亮度、對比、飽和度、色相、色溫、黑白、復古棕、負片、模糊、銳化、暗角、馬賽克、色彩分離、故障風、雜訊、鏡像、翻轉、綠幕去背
 - **標題與字幕**：大標題、副標題、下方名條、字幕、霓虹樣式；外框、陰影、底色、自訂字型、打字機動畫；SRT 匯入匯出
 - **自動字幕**：本機辨識，預設用台灣中文模型 Breeze-ASR-25（可選 large-v3-turbo／small／base），在停頓處自動切段
@@ -59,6 +59,7 @@ cargo test
 | 開啟／儲存／匯入 | Ctrl+O／Ctrl+S／Ctrl+I |
 | 時間軸縮放／平移 | Ctrl+滾輪／Shift+滾輪 |
 | 套用轉場 | 從左側轉場面板拖到兩段畫面的交界，或按「全部接點」；時間軸標記可點選編輯、右鍵移除 |
+| 調整轉場時間 | 拖曳時間軸轉場長條的兩端（長度）或中間（位置，接近置中時吸附，Alt 暫停吸附） |
 | 移動畫面中的片段 | 預設鎖定；開啟預覽下方的移動模式後拖曳、滾輪縮放，會顯示輔助線並吸附中心與邊緣（Alt 暫停吸附） |
 | 刪除軌道 | 軌道標頭的垃圾桶圖示 |
 | 軌道改名、排序 | 在軌道名稱按右鍵 |
@@ -75,7 +76,7 @@ cargo test
 | 片段 | `add(path [, start [, track]])`、`add_text(text, start, dur)`、`add_title(style, text, start, dur)`、`add_color(color, start, dur)` |
 | 編輯 | `split(id, t)`、`trim(id, start, end)`、`move_to(id, track, start)`、`remove(id)`、`ripple_delete(id)` |
 | 屬性 | `set(id, prop, value)`、`keyframe(id, prop, t, v [, easing])` |
-| 外觀 | `transition(id, name [, secs])`、`effect(id, name [, amount])`、`animate_in/animate_out(id, name, secs)`、`animate_loop(id, name, period)` |
+| 外觀 | `transition(id, name [, secs [, 參數]])`、`effect(id, name [, amount])`、`animate_in/animate_out(id, name, secs)`、`animate_loop(id, name, period)` |
 | AI | `auto_subtitle(id [, lang [, model]])`、`separate_vocals(id)`、`remove_background(id [, "person"\|"general"])`、`tts(text [, voice], start)`、`tts(text, voice, start, #{rate, pitch, pause})`、`voices()` |
 | 字幕 | `import_srt(path)`、`export_srt(path)` |
 | 輸出入 | `download(url [, max_height])`、`export_video(path [, preset [, codec]])`、`snapshot(t, path)` |
@@ -86,6 +87,7 @@ cargo test
 - 循環：`none pulse shake float spin swing blink jump`
 - 特效：`brightness contrast saturation hue temperature grayscale sepia invert blur sharpen vignette pixelate rgb_split glitch noise mirror flip chroma_key`
 - 轉場（加在 `id` 與前一段的交界，`none` 移除）：`dissolve fade_black fade_white wipe_left wipe_right wipe_up push_left push_up circle zoom blur`
+- 轉場參數寫法：`transition(id, "circle", 1.2, #{ x: 0.2, y: 0.8, softness: 0.1, easing: "linear" })`。共通 `easing`、`align`（-1～1）；擦除 `angle softness`；推移 `reverse`；圓形 `x y softness reverse`；縮放 `x y strength reverse`；淡場 `color hold`；模糊 `strength`
 - 緩動：`linear ease_in ease_out ease_in_out hold back bounce`
 - 匯出預設：`4k 1440p 1080p 720p 480p`；編碼：`h264 h265 av1`
 - `keyframe` 的時間是相對於片段開頭的秒數；`x`、`y` 以畫布寬高為 1，原點在中心

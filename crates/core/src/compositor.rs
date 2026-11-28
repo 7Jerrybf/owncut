@@ -52,7 +52,7 @@ impl Renderer {
                 let mut from = canvas.clone();
                 self.draw_or_report(project, active.from, t, &mut from);
                 self.draw_or_report(project, active.to, t, &mut canvas);
-                canvas = transition::blend(active.kind, from, canvas, active.progress);
+                canvas = transition::blend(&active.transition, from, canvas, active.progress);
                 continue;
             }
             for clip in track.clips.iter().filter(|c| c.contains(t) && c.content.is_visual()) {
@@ -227,7 +227,7 @@ mod tests {
         let mut p = Project::new(64, 36, 30.0);
         p.add_clip(Clip::new("r", Content::Solid { color: [200, 0, 0, 255] }, 0.0, 2.0));
         let mut blue = Clip::new("b", Content::Solid { color: [0, 0, 200, 255] }, 2.0, 2.0);
-        blue.transition = Some(ClipTransition { kind: TransitionKind::Dissolve, duration: 1.0 });
+        blue.transition = Some(ClipTransition { duration: 1.0, ..ClipTransition::new(TransitionKind::Dissolve) });
         p.add_clip(blue);
         let mut r = Renderer::new();
         let mut at = |t: f64| r.render(&p, t, 64, 36).pixel(5, 5);

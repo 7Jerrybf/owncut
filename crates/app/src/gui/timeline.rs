@@ -6,7 +6,7 @@ use super::thumbs::{PEAKS_PER_SECOND, Thumbs};
 use super::App;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use owncut_core::effects::Effect;
-use owncut_core::transition::ClipTransition;
+use owncut_core::transition::{ClipTransition, SpanDrag};
 use owncut_core::{Clip, Content, Project, Track, TrackKind};
 
 pub const HEADER_W: f32 = 176.0;
@@ -26,13 +26,23 @@ pub enum DragMode {
     Move,
     TrimStart,
     TrimEnd,
+    /// 拖曳轉場的起點、終點或整段。
+    TransitionStart,
+    TransitionEnd,
+    TransitionMove,
+}
+
+impl DragMode {
+    fn is_transition(self) -> bool {
+        matches!(self, DragMode::TransitionStart | DragMode::TransitionEnd | DragMode::TransitionMove)
+    }
 }
 
 #[derive(Clone, Copy)]
 pub struct Drag {
     pub id: u64,
     pub mode: DragMode,
-    /// 拖曳起點與片段開頭的時間差。
+    /// 拖曳起點與片段開頭（或被拖曳的轉場邊緣）的時間差。
     pub grab: f64,
 }
 
@@ -444,39 +454,117 @@ fn junction_for(track: &Track, clip: &Clip, right_half: bool) -> Option<(u64, f6
     if right_half { next.or(own) } else { own.or(next) }
 }
 
-/// 交界上的轉場標記。回傳 (被點選的片段, 要移除轉場的片段)。
+/// 轉場列的高度與抓取邊緣的寬度。
+const SPAN_H: f32 = 14.0;
+const SPAN_EDGE: f32 = 9.0;
+/// 轉場列太窄時仍保留的可抓取寬度。
+const SPAN_MIN_W: f32 = 34.0;
+
+/// 時間軸上對轉場的操作。
+#[derive(Default)]
+struct TransitionInput {
+    clicked: Option<u64>,
+    removed: Option<u64>,
+    started: Option<(u64, DragMode, f64)>,
+}
+
+/// 交界上的轉場：下緣的長條可拖曳調整時間，中央圖示用來點選。
 fn transition_markers(
     ui: &mut egui::Ui,
     track: &Track,
     lane: Rect,
     x_of: &dyn Fn(f64) -> f32,
-    clicked: &mut Option<u64>,
-    removed: &mut Option<u64>,
+    t_of: &dyn Fn(f32) -> f64,
+    dragging: Option<Drag>,
+    input: &mut TransitionInput,
 ) {
     let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
     for clip in &track.clips {
         let (Some(t), Some((from, to))) = (clip.transition, track.transition_span(clip)) else { continue };
-        let span = Rect::from_min_max(pos2(x_of(from), lane.bottom() - 11.0), pos2(x_of(to), lane.bottom() - 3.0));
-        painter.rect_filled(span, 3.0, Color32::from_white_alpha(120));
-        let mark = Rect::from_center_size(pos2(x_of(clip.start), lane.center().y + 5.0), vec2(22.0, 22.0));
-        if !lane.contains(mark.center()) {
-            continue;
-        }
-        let response = ui.interact(mark, ui.scope_id().with(("transition", clip.id)), Sense::click());
-        let fill = if response.hovered() { theme::ACCENT } else { Color32::from_black_alpha(215) };
-        painter.rect_filled(mark, 5.0, fill);
-        painter.rect_stroke(mark, 5.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
-        icons::image(Icon::Transition, 15.0).tint(Color32::WHITE).paint_at(ui, mark.shrink(3.5));
-        if response.clicked() {
-            *clicked = Some(clip.id);
-        }
-        let tip = format!("{}　{:.1} 秒（點擊編輯、右鍵移除）", t.kind.label(), to - from);
-        response.on_hover_text(tip).context_menu(|ui| {
-            if ui.add_enabled(!track.locked, icons::labeled(Icon::Trash, "移除轉場")).clicked() {
-                *removed = Some(clip.id);
-                ui.close();
+        let span = Rect::from_min_max(
+            pos2(x_of(from), lane.bottom() - SPAN_H - 3.0),
+            pos2(x_of(to), lane.bottom() - 3.0),
+        );
+        let grab = Rect::from_center_size(span.center(), vec2((span.width() + SPAN_EDGE).max(SPAN_MIN_W), SPAN_H + 4.0));
+        let mark = Rect::from_center_size(pos2(x_of(clip.start), lane.center().y - 2.0), vec2(22.0, 22.0));
+        let mode_at = |p: Pos2| {
+            if p.x < grab.left() + SPAN_EDGE {
+                DragMode::TransitionStart
+            } else if p.x > grab.right() - SPAN_EDGE {
+                DragMode::TransitionEnd
+            } else {
+                DragMode::TransitionMove
             }
-        });
+        };
+        let sense = if track.locked { Sense::click() } else { Sense::click_and_drag() };
+        let id = ui.scope_id().with(("transition", clip.id));
+        let visible = grab.intersect(lane);
+        let bar = visible.is_positive().then(|| ui.interact(visible, id.with("span"), sense));
+        // 圖示後註冊，重疊時優先。
+        let icon = lane.contains(mark.center()).then(|| ui.interact(mark, id, sense));
+
+        let active = dragging.filter(|d| d.id == clip.id && d.mode.is_transition());
+        let hovered = bar.as_ref().is_some_and(egui::Response::hovered) || active.is_some();
+        let fill = if hovered { theme::ACCENT.gamma_multiply(0.85) } else { Color32::from_white_alpha(120) };
+        painter.rect_filled(span, 3.0, fill);
+        if !track.locked {
+            // 兩端的把手。
+            for x in [span.left(), span.right()] {
+                let handle = Rect::from_center_size(pos2(x, span.center().y), vec2(4.0, SPAN_H + 2.0));
+                painter.rect_filled(handle, 2.0, Color32::WHITE);
+            }
+        }
+
+        let tip = format!(
+            "{}　{:.1} 秒\n拖曳兩端調整長度，拖曳中間改變位置\n點擊編輯、右鍵移除",
+            t.kind.label(),
+            to - from
+        );
+        if let Some(response) = &bar {
+            if let Some(p) = response.hover_pos().filter(|_| !track.locked) {
+                ui.ctx().set_cursor_icon(if mode_at(p) == DragMode::TransitionMove {
+                    egui::CursorIcon::Grab
+                } else {
+                    egui::CursorIcon::ResizeHorizontal
+                });
+            }
+        }
+        if let Some(response) = &icon {
+            let fill = if response.hovered() { theme::ACCENT } else { Color32::from_black_alpha(215) };
+            painter.rect_filled(mark, 5.0, fill);
+            painter.rect_stroke(mark, 5.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
+            icons::image(Icon::Transition, 15.0).tint(Color32::WHITE).paint_at(ui, mark.shrink(3.5));
+        }
+        for (response, on_icon) in [(bar, false), (icon, true)] {
+            let Some(response) = response else { continue };
+            if response.clicked() {
+                input.clicked = Some(clip.id);
+            }
+            if response.drag_started_by(egui::PointerButton::Primary) {
+                let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(span.center());
+                let mode = if on_icon { DragMode::TransitionMove } else { mode_at(press) };
+                let anchor = if mode == DragMode::TransitionEnd { to } else { from };
+                input.started = Some((clip.id, mode, t_of(press.x) - anchor));
+            }
+            // 拖曳中改顯示即時秒數，不用提示框遮住。
+            let response = if active.is_none() { response.on_hover_text(&tip) } else { response };
+            response.context_menu(|ui| {
+                if ui.add_enabled(!track.locked, icons::labeled(Icon::Trash, "移除轉場")).clicked() {
+                    input.removed = Some(clip.id);
+                    ui.close();
+                }
+            });
+        }
+        if active.is_some() {
+            let text = format!("{:.2} 秒（前 {:.2}／後 {:.2}）", to - from, clip.start - from, to - clip.start);
+            let galley = painter.layout_no_wrap(text, egui::FontId::proportional(12.0), Color32::WHITE);
+            let size = galley.size() + vec2(10.0, 4.0);
+            // 靠近軌道邊緣時往內收，避免被裁掉。
+            let x = (span.center().x - size.x / 2.0).min(lane.right() - size.x).max(lane.left());
+            let label = Rect::from_min_size(pos2(x, lane.top() + 3.0), size);
+            painter.rect_filled(label, 4.0, Color32::from_black_alpha(225));
+            painter.galley(label.min + vec2(5.0, 2.0), galley, Color32::WHITE);
+        }
     }
 }
 
@@ -513,8 +601,7 @@ fn tracks(
     let mut started: Option<(u64, DragMode, f64)> = None;
     let mut dropped = None;
     let mut dropped_transition = None;
-    let mut marker_clicked = None;
-    let mut marker_removed = None;
+    let mut markers = TransitionInput::default();
     let pps = app.view.pixels_per_second;
     let modifiers = ui.input(|i| i.modifiers);
     let dragging_effect = egui::DragAndDrop::has_payload_of_type::<Effect>(ui.ctx());
@@ -682,15 +769,20 @@ fn tracks(
         }
         if !dragging_effect && !dragging_transition {
             let track = &app.project.tracks[index];
-            transition_markers(ui, track, lane, x_of, &mut marker_clicked, &mut marker_removed);
+            transition_markers(ui, track, lane, x_of, t_of, app.view.drag, &mut markers);
         }
     }
 
-    if let Some(id) = marker_clicked {
+    if let Some(id) = markers.clicked {
         app.selected.set(id);
     }
-    if let Some(c) = marker_removed.and_then(|id| app.project.clip_mut(id)) {
+    if let Some(c) = markers.removed.and_then(|id| app.project.clip_mut(id)) {
         c.transition = None;
+    }
+    if let Some((id, mode, grab)) = markers.started {
+        // 右側面板跟著顯示這個轉場。
+        app.selected.set(id);
+        app.view.drag = Some(Drag { id, mode, grab });
     }
 
     if let Some(id) = clicked {
@@ -724,7 +816,38 @@ fn tracks(
                 if snapping { snap_time(&app.project, t, &moving, app.playhead, tolerance) } else { None }
             };
             let t = t_of(p.x);
+            let free = ui.input(|i| i.modifiers.alt) || !snapping;
             match drag.mode {
+                mode if mode.is_transition() => {
+                    let playhead = app.playhead;
+                    let Some((index, _)) = app.project.find(drag.id) else { return };
+                    let track = &mut app.project.tracks[index];
+                    let wanted = t - drag.grab;
+                    let to_playhead =
+                        |t: f64| if !free && (t - playhead).abs() < tolerance { playhead } else { t };
+                    let change = match mode {
+                        DragMode::TransitionStart => SpanDrag::Start(to_playhead(wanted)),
+                        DragMode::TransitionEnd => SpanDrag::End(to_playhead(wanted)),
+                        _ => {
+                            // 接近置中時吸附回交界中央。
+                            let length = track
+                                .clips
+                                .iter()
+                                .find(|c| c.id == drag.id)
+                                .and_then(|c| track.transition_span(c))
+                                .map_or(0.0, |(from, to)| to - from);
+                            let centred = clip.start - length / 2.0;
+                            let near = !free && (wanted - centred).abs() < tolerance;
+                            SpanDrag::Move(if near { centred } else { wanted })
+                        }
+                    };
+                    track.drag_transition(drag.id, change);
+                    ui.ctx().set_cursor_icon(if mode == DragMode::TransitionMove {
+                        egui::CursorIcon::Grabbing
+                    } else {
+                        egui::CursorIcon::ResizeHorizontal
+                    });
+                }
                 DragMode::TrimStart => {
                     let v = snap(t).unwrap_or(t);
                     app.project.trim_start(drag.id, v);
@@ -745,6 +868,7 @@ fn tracks(
                         .map(|(i, _)| *i);
                     move_selection(&mut app.project, &moving, drag.id, target, start);
                 }
+                _ => {}
             }
         }
     }

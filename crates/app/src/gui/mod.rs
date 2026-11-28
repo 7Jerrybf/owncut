@@ -51,6 +51,8 @@ pub struct App {
     path: Option<PathBuf>,
     selected: Selection<u64>,
     playhead: f64,
+    /// 試播片段時，到這個時間就停下。
+    stop_at: Option<f64>,
     player: Option<player::Player>,
     audio: AudioCache,
     preview: preview::Preview,
@@ -119,6 +121,7 @@ impl App {
             path: None,
             selected: Default::default(),
             playhead: 0.0,
+            stop_at: None,
             player: None,
             thumbs: thumbs::Thumbs::new(ctx.clone(), audio.clone()),
             audio,
@@ -147,6 +150,7 @@ impl App {
     }
 
     fn seek(&mut self, t: f64) {
+        self.stop_at = None;
         self.playhead = t.max(0.0);
         if self.player.is_some() {
             self.player = Some(player::Player::new(self.shared.clone(), self.audio.clone(), self.playhead));
@@ -154,6 +158,7 @@ impl App {
     }
 
     fn toggle_play(&mut self) {
+        self.stop_at = None;
         if self.player.take().is_some() {
             return;
         }
@@ -284,6 +289,28 @@ impl App {
         }
         let ids = self.selected.items().to_vec();
         self.set_transitions(transition, &ids);
+        if let Some(id) = self.selected.primary() {
+            self.show_transition(id);
+        }
+    }
+
+    /// 停在片段開頭轉場的中段，讓預覽畫面直接反映參數調整。
+    fn show_transition(&mut self, id: u64) {
+        let span = self.project.find(id).and_then(|(t, c)| {
+            let track = &self.project.tracks[t];
+            track.transition_span(&track.clips[c])
+        });
+        if let Some((from, to)) = span.filter(|_| self.player.is_none()) {
+            self.seek((from + to) / 2.0);
+        }
+    }
+
+    /// 播放一小段後自動停下。
+    fn play_range(&mut self, from: f64, to: f64) {
+        self.player = None;
+        self.seek(from);
+        self.toggle_play();
+        self.stop_at = Some(to);
     }
 
     fn apply_transition_everywhere(&mut self, transition: ClipTransition) {
@@ -309,7 +336,8 @@ impl App {
         if targets.is_empty() {
             self.error("轉場需要加在兩段緊鄰畫面的交界（套在後面那一段），請先讓片段首尾相接");
         } else {
-            self.status(format!("已在 {} 個交界加入「{}」轉場", targets.len(), transition.kind.label()));
+            let name = transition.kind.label();
+            self.status(format!("已在 {} 個交界加入「{name}」轉場，可在右側面板調整參數", targets.len()));
         }
     }
 
@@ -714,6 +742,11 @@ impl eframe::App for App {
             if self.playhead >= self.project.duration() {
                 self.playhead = self.project.duration();
                 self.player = None;
+            }
+            if let Some(end) = self.stop_at.filter(|&end| self.playhead >= end) {
+                self.playhead = end;
+                self.player = None;
+                self.stop_at = None;
             }
             ctx.request_repaint();
         }

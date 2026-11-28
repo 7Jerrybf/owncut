@@ -428,6 +428,62 @@ fn transitions_need_a_junction() {
 }
 
 #[test]
+fn applying_a_transition_shows_it_and_its_settings_can_be_tried() {
+    use owncut_core::transition::{ClipTransition, TransitionKind};
+    let (ctx, mut app, _, _) = setup();
+    let second = add_solid(&mut app, 4.0);
+    let mut circle = ClipTransition::new(TransitionKind::Circle);
+    circle.align = 1.0;
+    app.apply_transition(circle, Some(second));
+    // 播放點移到轉場中段，右側面板顯示這一段的參數。
+    assert!((app.playhead - 4.4).abs() < 1e-6, "{}", app.playhead);
+    assert_eq!(app.selected.primary(), Some(second));
+    for kind in TransitionKind::ALL {
+        app.project.clip_mut(second).unwrap().transition.as_mut().unwrap().set_kind(kind);
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.project.clip(second).unwrap().transition.map(|t| (t.kind, t.align)), Some((kind, 1.0)));
+    }
+    app.play_range(3.5, 5.3);
+    assert_eq!(app.stop_at, Some(5.3));
+    app.seek(1.0);
+    assert_eq!(app.stop_at, None);
+}
+
+#[test]
+fn dragging_the_transition_bar_retimes_it() {
+    use owncut_core::transition::{ClipTransition, TransitionKind};
+    let (ctx, mut app, first, y) = setup();
+    let second = add_solid(&mut app, 4.0);
+    let mut dissolve = ClipTransition::new(TransitionKind::Dissolve);
+    dissolve.duration = 1.0;
+    app.apply_transition(dissolve, Some(second));
+    app.selected.clear();
+    frame(&ctx, &mut app, vec![]);
+    let span = |app: &App| {
+        let (t, c) = app.project.find(second).unwrap();
+        app.project.tracks[t].transition_span(&app.project.tracks[t].clips[c]).unwrap()
+    };
+    let starts = |app: &App| (app.project.clip(first).unwrap().start, app.project.clip(second).unwrap().start);
+    let before = starts(&app);
+    // 轉場長條在片段下緣。
+    let bar = y + 26.0;
+    let close = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 0.1 && (a.1 - b.1).abs() < 0.1;
+
+    // 拖右端：只改終點。
+    drag(&ctx, &mut app, pos2(x_at(4.5), bar), pos2(x_at(4.9), bar));
+    assert!(close(span(&app), (3.5, 4.9)), "{:?}", span(&app));
+    // 拖左端：只改起點。
+    drag(&ctx, &mut app, pos2(x_at(3.5), bar), pos2(x_at(3.2), bar));
+    assert!(close(span(&app), (3.2, 4.9)), "{:?}", span(&app));
+    // 拖中間：整段移動。
+    drag(&ctx, &mut app, pos2(x_at(4.4), bar), pos2(x_at(4.2), bar));
+    assert!(close(span(&app), (3.0, 4.7)), "{:?}", span(&app));
+    assert_eq!(app.selected.primary(), Some(second));
+    // 片段本身不受影響。
+    assert_eq!(starts(&app), before);
+}
+
+#[test]
 fn dropping_a_transition_near_a_cut_applies_it_to_the_later_clip() {
     use owncut_core::transition::{ClipTransition, TransitionKind};
     let (ctx, mut app, first, y) = setup();

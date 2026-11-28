@@ -249,15 +249,15 @@ impl Library {
         self.effect_original.texture.as_ref()
     }
 
-    fn blended(&self, kind: TransitionKind, progress: f64) -> Option<Frame> {
+    fn blended(&self, t: &ClipTransition, progress: f64) -> Option<Frame> {
         let [a, b] = self.transition_source.frames.as_slice() else { return None };
-        Some(transition::blend(kind, a.clone(), b.clone(), progress))
+        Some(transition::blend(t, a.clone(), b.clone(), progress))
     }
 
     fn transition_texture(&mut self, ctx: &egui::Context, i: usize, progress: f64) -> Option<&TextureHandle> {
         let key = (self.transition_source.version, (progress * 1000.0) as u32);
         if self.transition_thumbs[i].key != Some(key) {
-            let frame = self.blended(TransitionKind::ALL[i], progress)?;
+            let frame = self.blended(&ClipTransition::new(TransitionKind::ALL[i]), progress)?;
             let thumb = &mut self.transition_thumbs[i];
             upload(ctx, &mut thumb.texture, "transition", &frame);
             thumb.key = Some(key);
@@ -408,7 +408,7 @@ pub fn transition_detail(app: &mut App, ui: &mut egui::Ui) {
         ui.horizontal_top(|ui| {
             let (area, _) = ui.allocate_exact_size(preview_size(ui), Sense::hover());
             let progress = looping(ui);
-            if let Some(frame) = library.blended(library.transition.kind, progress) {
+            if let Some(frame) = library.blended(&library.transition, progress) {
                 upload(ui.ctx(), &mut library.transition_detail, "transition_detail", &frame);
             }
             if let Some(t) = &library.transition_detail {
@@ -422,6 +422,11 @@ pub fn transition_detail(app: &mut App, ui: &mut egui::Ui) {
                 ui.add(Slider::new(&mut library.transition.duration, MIN_LENGTH..=MAX_LENGTH))
                     .on_hover_text("轉場秒數");
                 ui.label(egui::RichText::new("秒").small().color(theme::MUTED));
+            });
+        });
+        egui::CollapsingHeader::new("更多參數").id_salt("library_transition").show_unindented(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                super::inspector::transition_params(ui, &mut library.transition);
             });
         });
         let chosen = library.transition;
@@ -463,9 +468,10 @@ pub fn transition_list(app: &mut App, ui: &mut egui::Ui) {
                 }
             }
             if response.clicked() || response.drag_started() {
-                library.transition.kind = kind;
+                library.transition.set_kind(kind);
             }
-            let payload = ClipTransition { kind, ..library.transition };
+            let mut payload = library.transition;
+            payload.set_kind(kind);
             response.dnd_set_drag_payload(payload);
             if response.double_clicked() {
                 apply = Some(payload);
