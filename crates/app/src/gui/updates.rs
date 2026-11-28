@@ -1,4 +1,4 @@
-//! 啟動時的環境檢查：缺少 FFmpeg 時協助下載、有新版本時協助更新。
+//! 啟動時的環境檢查：缺少依賴時協助下載、有新版本時協助更新。
 
 use super::icons::{self, Icon};
 use super::theme;
@@ -10,6 +10,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 pub const JOB_FFMPEG: &str = "安裝 FFmpeg";
+pub const JOB_DENO: &str = "安裝 Deno";
 pub const JOB_UPDATE: &str = "下載更新";
 
 #[derive(Default)]
@@ -17,6 +18,8 @@ pub struct Environment {
     pub ffmpeg_missing: bool,
     /// 使用者關掉提示視窗後只在狀態列提醒。
     pub ffmpeg_dismissed: bool,
+    /// 沒有 Deno 也沒有 Node.js，無法下載 YouTube。
+    pub js_missing: bool,
     pub release: Option<Release>,
     checking: Option<Receiver<Release>>,
     /// 下載完成、等待重新啟動套用的更新。
@@ -30,6 +33,7 @@ impl App {
     pub(super) fn check_environment(&mut self, ctx: &egui::Context) {
         update::cleanup();
         self.environment.ffmpeg_missing = !setup::ffmpeg_available();
+        self.environment.js_missing = !setup::js_runtime_available();
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -45,6 +49,13 @@ impl App {
         self.jobs.spawn(ctx, JOB_FFMPEG, |task| {
             setup::install_ffmpeg(task)?;
             Ok(Box::new(|_: &mut owncut_core::Project| Ok("FFmpeg 安裝完成，可以匯入素材了".into())))
+        });
+    }
+
+    fn start_install_deno(&mut self, ctx: &egui::Context) {
+        self.jobs.spawn(ctx, JOB_DENO, |task| {
+            setup::install_deno(task)?;
+            Ok(Box::new(|_: &mut owncut_core::Project| Ok("Deno 安裝完成，可以下載 YouTube 了".into())))
         });
     }
 
@@ -66,6 +77,9 @@ impl App {
         // 安裝工作結束後重新偵測。
         if self.environment.ffmpeg_missing && self.message.as_ref().is_some_and(|m| m.0.starts_with("FFmpeg 安裝完成")) {
             self.environment.ffmpeg_missing = !setup::ffmpeg_available();
+        }
+        if self.environment.js_missing && self.message.as_ref().is_some_and(|m| m.0.starts_with("Deno 安裝完成")) {
+            self.environment.js_missing = !setup::js_runtime_available();
         }
         if !self.environment.apply_now || self.environment.ready.lock().is_ok_and(|r| r.is_none()) {
             return;
@@ -123,6 +137,21 @@ pub fn ffmpeg_window(app: &mut App, ctx: &egui::Context) {
         app.start_install_ffmpeg(ctx);
     }
     app.environment.ffmpeg_dismissed |= later;
+}
+
+/// 下載面板裡的提醒：缺少 YouTube 需要的執行環境。
+pub fn js_runtime_notice(app: &mut App, ui: &mut egui::Ui) {
+    if !app.environment.js_missing {
+        return;
+    }
+    ui.horizontal(|ui| {
+        icons::show(ui, Icon::Alert, 17.0, theme::WARNING);
+        ui.label("下載 YouTube 需要 Deno");
+    });
+    let label = format!("下載並安裝 Deno（約 {} MB）", setup::DENO_DOWNLOAD_MB);
+    if ui.add_enabled(!app.jobs.is_running(JOB_DENO), egui::Button::new(label)).clicked() {
+        app.start_install_deno(ui.ctx());
+    }
 }
 
 /// 狀態列上方的提醒。

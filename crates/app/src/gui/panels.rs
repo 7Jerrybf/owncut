@@ -433,6 +433,7 @@ fn downloads(app: &mut App, ui: &mut egui::Ui) {
     if ui.add_enabled(idle, egui::Button::new("更新 yt-dlp")).on_hover_text("下載失敗時先更新再試一次").clicked() {
         app.start_update_yt_dlp(ui.ctx());
     }
+    super::updates::js_runtime_notice(app, ui);
     ui.separator();
     hint(ui, "請僅下載您擁有權利或授權使用的內容，並遵守各網站服務條款。");
 }

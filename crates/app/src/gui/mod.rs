@@ -503,7 +503,7 @@ impl App {
 
     fn reset_to(&mut self, project: Project, path: Option<PathBuf>) {
         // 背景工作的片段編號屬於舊專案，必須取消；安裝類工作與專案無關。
-        self.jobs.cancel_except(&[updates::JOB_FFMPEG, updates::JOB_UPDATE, JOB_YTDLP]);
+        self.jobs.cancel_except(&[updates::JOB_FFMPEG, updates::JOB_DENO, updates::JOB_UPDATE, JOB_YTDLP]);
         self.player = None;
         self.committed = project.clone();
         self.saved = project.clone();

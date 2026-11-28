@@ -81,8 +81,16 @@ pub fn download(url: &str, dir: &Path, options: &Options, task: &Task) -> Result
     if let Some(dir) = found.parent().filter(|d| !d.as_os_str().is_empty()) {
         cmd.arg("--ffmpeg-location").arg(dir);
     }
-    // YouTube 需要 JavaScript 執行環境；沒有 deno 時改用 node。
-    if !has_program("deno") && has_program("node") {
+    // YouTube 需要 JavaScript 執行環境。yt-dlp 只會在 PATH 找 deno，其他位置要指明；
+    // 沒有 deno 時改用 node。
+    if has_program("deno") {
+        let deno = ffmpeg::tool("deno");
+        if deno.parent().is_some_and(|d| !d.as_os_str().is_empty()) {
+            let mut runtime = std::ffi::OsString::from("deno:");
+            runtime.push(deno);
+            cmd.arg("--js-runtimes").arg(runtime);
+        }
+    } else if has_program("node") {
         cmd.args(["--js-runtimes", "node"]);
     }
     cmd.arg("--").arg(url);

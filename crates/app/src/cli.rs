@@ -27,7 +27,8 @@ const HELP: &str = "OwnCut 影片編輯器
   owncut install-edge-tts                安裝 Edge 線上語音（pip）
   owncut voices                          列出語音
   owncut doctor                          檢查外部工具
-  owncut setup-ffmpeg                    下載 FFmpeg 到 OwnCut 資料夾
+  owncut setup [ffmpeg] [deno]           下載缺少的依賴（不指定時兩者都裝）
+  owncut setup-ffmpeg                    重新下載 FFmpeg 到 OwnCut 資料夾
   owncut update-ytdlp                    更新 yt-dlp
   owncut version                         顯示版本並檢查更新";
 
@@ -177,6 +178,7 @@ pub fn run(args: &[String]) -> Result<()> {
             eprintln!();
             println!("{}", setup::ffmpeg_dir().display());
         }
+        "setup" => install_dependencies(&args, &task)?,
         "update-ytdlp" => {
             let result = download::update_yt_dlp(&task)?;
             eprintln!();
@@ -193,6 +195,45 @@ pub fn run(args: &[String]) -> Result<()> {
         other => bail!("未知指令：{other}\n\n{HELP}"),
     }
     Ok(())
+}
+
+/// 下載缺少的依賴；一項失敗仍會嘗試其他項目。安裝程式用 `--pause-on-error`
+/// 讓視窗停住，使用者才看得到錯誤。
+fn install_dependencies(args: &[String], task: &Task) -> Result<()> {
+    type Dependency = (&'static str, fn() -> bool, fn(&Task) -> Result<()>);
+    const ALL: [Dependency; 2] = [
+        ("ffmpeg", setup::ffmpeg_available, setup::install_ffmpeg),
+        ("deno", setup::deno_available, setup::install_deno),
+    ];
+    let pause = args.iter().any(|a| a == "--pause-on-error");
+    let wanted: Vec<&str> = args.iter().map(String::as_str).filter(|a| *a != "--pause-on-error").collect();
+    if let Some(unknown) = wanted.iter().find(|w| !ALL.iter().any(|d| d.0 == **w)) {
+        bail!("不認得的項目：{unknown}（可用 ffmpeg、deno）");
+    }
+    let mut failed = Vec::new();
+    for (name, available, install) in ALL {
+        if !wanted.is_empty() && !wanted.contains(&name) {
+            continue;
+        }
+        if available() {
+            println!("{name} 已經可以使用，略過");
+            continue;
+        }
+        let result = install(task);
+        eprintln!();
+        if let Err(e) = result {
+            eprintln!("{name} 安裝失敗：{e:#}");
+            failed.push(name);
+        }
+    }
+    if failed.is_empty() {
+        return Ok(());
+    }
+    if pause {
+        eprintln!("可以稍後在 OwnCut 裡重新下載。按 Enter 關閉視窗。");
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+    bail!("安裝失敗：{}", failed.join("、"))
 }
 
 fn doctor() {

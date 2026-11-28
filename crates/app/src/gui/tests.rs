@@ -547,6 +547,8 @@ fn update_and_ffmpeg_notices_render_and_survive_new_projects() {
     app.environment.release =
         Some(Release { version: "9.9.9".into(), page: "https://example.invalid".into(), asset: None });
     app.environment.ffmpeg_missing = true;
+    app.environment.js_missing = true;
+    app.panels.tab = panels::Tab::Download;
     for dismissed in [false, true] {
         app.environment.ffmpeg_dismissed = dismissed;
         let input = RawInput {

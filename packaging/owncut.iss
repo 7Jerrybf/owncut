@@ -1,4 +1,4 @@
-; OwnCut installer. Built by packaging\package.ps1, which passes Version and Stage.
+﻿; OwnCut installer. Built by packaging\package.ps1, which passes Version and Stage.
 ; Installs for the current user only, so no administrator rights are needed.
 
 [Setup]
@@ -22,6 +22,9 @@ UninstallDisplayIcon={app}\owncut.exe
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+; Checked by default. The program verifies each download against a pinned SHA-256.
+Name: "ffmpeg"; Description: "FFmpeg：匯入與匯出影片必要（下載約 105 MB，GPL 授權）"; GroupDescription: "安裝時下載（需要網路）："
+Name: "deno"; Description: "Deno：下載 YouTube 影片需要（下載約 43 MB）"; GroupDescription: "安裝時下載（需要網路）："
 
 [Files]
 Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
@@ -31,5 +34,10 @@ Name: "{autoprograms}\OwnCut"; Filename: "{app}\owncut.exe"
 Name: "{autodesktop}\OwnCut"; Filename: "{app}\owncut.exe"; Tasks: desktopicon
 
 [Run]
+; Each opens a console window showing progress. Items already available are skipped.
+; A failure does not undo the installation; the program offers the download again.
+; Silent runs are updates, which must not stop to download anything.
+Filename: "{app}\owncut.exe"; Parameters: "setup ffmpeg --pause-on-error"; StatusMsg: "正在下載 FFmpeg…"; Tasks: ffmpeg; Check: not WizardSilent; Flags: waituntilterminated
+Filename: "{app}\owncut.exe"; Parameters: "setup deno --pause-on-error"; StatusMsg: "正在下載 Deno…"; Tasks: deno; Check: not WizardSilent; Flags: waituntilterminated
 ; No "skipifsilent": a silent update has to start the new version again.
 Filename: "{app}\owncut.exe"; Description: "{cm:LaunchProgram,OwnCut}"; Flags: nowait postinstall
