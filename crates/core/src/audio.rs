@@ -1,7 +1,7 @@
 //! 多軌混音。素材解碼後快取為 48 kHz 立體聲，預覽與匯出共用。
 
 use crate::ffmpeg;
-use crate::project::{Clip, Project};
+use crate::project::{Clip, MAX_TRACK_VOLUME, Project, Track};
 use anyhow::{Result, anyhow};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -78,7 +78,7 @@ impl AudioCache {
     /// 等待專案用到的所有音訊解碼完成。
     pub fn preload(&self, project: &Project, task: &crate::Task) -> Result<()> {
         let sources: Vec<(&Path, f64)> = audible(project)
-            .filter_map(|c| c.content.path().map(|p| (p, c.speed)))
+            .filter_map(|(_, c)| c.content.path().map(|p| (p, c.speed)))
             .collect();
         for (p, s) in &sources {
             self.try_get(p, *s);
@@ -92,14 +92,14 @@ impl AudioCache {
     }
 }
 
-/// 會發出聲音的片段（排除靜音軌道與片段）。
-pub fn audible(project: &Project) -> impl Iterator<Item = &Clip> {
+/// 會發出聲音的片段與所在軌道（排除靜音或音量為零的軌道、靜音片段）。
+pub fn audible(project: &Project) -> impl Iterator<Item = (&Track, &Clip)> {
     project
         .tracks
         .iter()
-        .filter(|t| !t.muted)
-        .flat_map(|t| t.clips.iter())
-        .filter(|c| !c.muted && c.content.has_audio())
+        .filter(|t| !t.muted && t.volume > 0.0)
+        .flat_map(|t| t.clips.iter().map(move |c| (t, c)))
+        .filter(|(_, c)| !c.muted && c.content.has_audio())
 }
 
 /// 波形：每秒 `per_second` 個峰值（0～1）。
@@ -128,7 +128,8 @@ pub fn mix(project: &Project, cache: &AudioCache, start: f64, rate: u32, out: &m
     out.fill(0.0);
     let frames = out.len() / 2;
     let end = start + frames as f64 / rate as f64;
-    for clip in audible(project) {
+    for (track, clip) in audible(project) {
+        let level = track.volume.clamp(0.0, MAX_TRACK_VOLUME) as f32;
         if clip.end() <= start || clip.start >= end {
             continue;
         }
@@ -149,7 +150,7 @@ pub fn mix(project: &Project, cache: &AudioCache, start: f64, rate: u32, out: &m
             let local = start + i as f64 / rate as f64 - clip.start;
             // 音量每 64 個取樣更新一次即可。
             if i == first || i % 64 == 0 {
-                g = gain(clip, local);
+                g = gain(clip, local) * level;
             }
             // 快取已套用變速，因此素材起點也要除以速度。
             let pos = (clip.source_in / clip.speed + local).max(0.0) * SAMPLE_RATE as f64;
@@ -174,6 +175,32 @@ pub fn mix(project: &Project, cache: &AudioCache, start: f64, rate: u32, out: &m
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn track_volume_scales_the_mix() {
+        use crate::project::Content;
+        let mut p = Project::default();
+        let content = Content::Audio { path: "tone.wav".into(), source_duration: 1.0 };
+        let id = p.add_clip(Clip::new("a", content, 0.0, 1.0));
+        let track = p.find(id).unwrap().0;
+        let cache = AudioCache::default();
+        let samples = vec![8192i16; SAMPLE_RATE as usize * 2];
+        cache.shared.map.lock().unwrap().insert(key(Path::new("tone.wav"), 1.0), Entry::Ready(Arc::new(samples)));
+        let level = |p: &Project| {
+            let mut out = [0.0f32; 8];
+            mix(p, &cache, 0.25, SAMPLE_RATE, &mut out, false).unwrap();
+            out[0]
+        };
+        assert!((level(&p) - 0.25).abs() < 1e-4);
+        p.tracks[track].volume = 0.5;
+        assert!((level(&p) - 0.125).abs() < 1e-4);
+        p.tracks[track].volume = 0.0;
+        assert_eq!(level(&p), 0.0);
+        // 舊專案沒有軌道音量時視為原始音量。
+        let mut json = serde_json::to_value(&p.tracks[track]).unwrap();
+        json.as_object_mut().unwrap().remove("volume");
+        assert_eq!(serde_json::from_value::<Track>(json).unwrap().volume, 1.0);
+    }
 
     #[test]
     fn peaks_follow_loudness() {

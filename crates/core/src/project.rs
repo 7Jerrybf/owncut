@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 /// 片段最短長度（秒）。
 pub const MIN_DURATION: f64 = 0.05;
+/// 軌道音量上限（1.0 為原始音量）。
+pub const MAX_TRACK_VOLUME: f64 = 2.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrackKind {
@@ -249,6 +251,9 @@ pub struct Track {
     pub kind: TrackKind,
     #[serde(default)]
     pub muted: bool,
+    /// 整條軌道的音量，與片段音量相乘。
+    #[serde(default = "one")]
+    pub volume: f64,
     #[serde(default)]
     pub hidden: bool,
     #[serde(default)]
@@ -350,7 +355,7 @@ impl Project {
     /// 在指定索引插入空軌道，超出範圍時放到最上層。回傳實際索引。
     pub fn insert_track(&mut self, index: usize, kind: TrackKind, name: impl Into<String>) -> usize {
         let id = self.new_id();
-        let track = Track { id, name: name.into(), kind, muted: false, hidden: false, locked: false, clips: Vec::new() };
+        let track = Track { id, name: name.into(), kind, muted: false, volume: 1.0, hidden: false, locked: false, clips: Vec::new() };
         let index = index.min(self.tracks.len());
         self.tracks.insert(index, track);
         index

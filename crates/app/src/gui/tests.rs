@@ -464,6 +464,41 @@ fn clipboard_shortcuts_copy_cut_and_paste_at_the_playhead() {
 }
 
 #[test]
+fn audio_track_header_slider_sets_the_track_volume() {
+    let ctx = egui::Context::default();
+    let mut app = App::new(ctx.clone());
+    frame(&ctx, &mut app, vec![]);
+    let audio = |app: &App| app.project.tracks.iter().find(|t| t.kind == TrackKind::Audio).unwrap().volume;
+    // 滑桿在音訊軌標頭下排；由下往上找出它的列。
+    let (from, to) = (timeline::HEADER_W - 82.0, 78.0);
+    let y = (30..400)
+        .step_by(4)
+        .map(|y| y as f32)
+        .find(|&y| {
+            drag(&ctx, &mut app, pos2(from, y), pos2(to, y));
+            audio(&app) < 0.2
+        })
+        .expect("拖曳滑桿應降低音量");
+    // 右鍵開選單但不改音量。
+    let before = audio(&app);
+    secondary(&ctx, &mut app, pos2(from, y));
+    assert!(egui::Popup::is_any_open(&ctx));
+    assert_eq!(audio(&app), before);
+    // 按兩下回到原始音量。
+    let escape = Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+    frame(&ctx, &mut app, vec![escape]);
+    // 隔一段時間，避免與前面的右鍵合計成連點。
+    for _ in 0..60 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    click(&ctx, &mut app, pos2(from, y));
+    click(&ctx, &mut app, pos2(from, y));
+    assert_eq!(audio(&app), 1.0);
+    // 影像軌不受影響。
+    assert!(app.project.tracks.iter().filter(|t| t.kind == TrackKind::Video).all(|t| t.volume == 1.0));
+}
+
+#[test]
 fn dragging_an_effect_from_the_panel_applies_it() {
     let ctx = egui::Context::default();
     egui_extras::install_image_loaders(&ctx);

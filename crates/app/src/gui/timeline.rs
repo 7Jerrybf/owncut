@@ -7,6 +7,7 @@ use super::App;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use owncut_core::anim::{LoopAnim, Transition};
 use owncut_core::effects::Effect;
+use owncut_core::project::MAX_TRACK_VOLUME;
 use owncut_core::transition::{ClipTransition, SpanDrag, TransitionKind};
 use owncut_core::{Clip, Content, Project, Track, TrackKind};
 
@@ -150,14 +151,23 @@ fn draw_thumbnails(painter: &egui::Painter, thumbs: &mut Thumbs, clip: &Clip, ar
     }
 }
 
-fn draw_waveform(painter: &egui::Painter, thumbs: &mut Thumbs, clip: &Clip, area: Rect, left: f32, pps: f32, color: Color32) {
+fn draw_waveform(
+    painter: &egui::Painter,
+    thumbs: &mut Thumbs,
+    clip: &Clip,
+    area: Rect,
+    left: f32,
+    pps: f32,
+    color: Color32,
+    level: f32,
+) {
     let Some(path) = clip.content.path() else { return };
     let visible = area.intersect(painter.clip_rect());
     if !visible.is_positive() {
         return;
     }
     let Some(peaks) = thumbs.waveform(path, clip.speed) else { return };
-    let volume = clip.volume.value.clamp(0.0, 4.0) as f32;
+    let volume = clip.volume.value.clamp(0.0, 4.0) as f32 * level;
     // 波形資料已套用變速。
     let origin = clip.source_in / clip.speed;
     let index = |x: f32| ((origin + ((x - left) / pps) as f64) * PEAKS_PER_SECOND as f64).max(0.0) as usize;
@@ -174,7 +184,7 @@ fn draw_waveform(painter: &egui::Painter, thumbs: &mut Thumbs, clip: &Clip, area
     }
 }
 
-fn draw_clip(painter: &egui::Painter, thumbs: &mut Thumbs, clip: &Clip, rect: Rect, lane: Rect, pps: f32, selected: bool, dimmed: bool) {
+fn draw_clip(painter: &egui::Painter, thumbs: &mut Thumbs, clip: &Clip, rect: Rect, lane: Rect, pps: f32, selected: bool, dimmed: bool, level: f32) {
     let color = clip_color(&clip.content, clip.is_subtitle);
     painter.rect_filled(rect, 6.0, color);
     let body = Rect::from_min_max(pos2(rect.left(), rect.top() + LABEL_H), rect.max).shrink2(vec2(1.5, 0.0));
@@ -185,12 +195,12 @@ fn draw_clip(painter: &egui::Painter, thumbs: &mut Thumbs, clip: &Clip, rect: Re
             if *has_audio && !clip.muted {
                 let strip = Rect::from_min_max(pos2(body.left(), body.bottom() - 16.0), body.max);
                 painter.rect_filled(strip.intersect(painter.clip_rect()), 0.0, Color32::from_black_alpha(140));
-                draw_waveform(painter, thumbs, clip, strip, rect.left(), pps, Color32::from_rgb(150, 205, 255));
+                draw_waveform(painter, thumbs, clip, strip, rect.left(), pps, Color32::from_rgb(150, 205, 255), level);
             }
         }
         Content::Image { .. } => draw_thumbnails(painter, thumbs, clip, body, rect.left(), pps),
         Content::Audio { .. } => {
-            draw_waveform(painter, thumbs, clip, body, rect.left(), pps, Color32::from_rgb(160, 240, 190));
+            draw_waveform(painter, thumbs, clip, body, rect.left(), pps, Color32::from_rgb(160, 240, 190), level);
         }
         Content::Text(t) => {
             let line = t.text.replace('\n', " ");
@@ -721,6 +731,48 @@ enum TrackAction {
     Remove,
 }
 
+/// 影像軌的聲音通常分在音訊軌；只有仍帶聲音或已靜音的影像軌才顯示靜音開關。
+fn shows_mute(track: &Track) -> bool {
+    track.kind == TrackKind::Audio || track.muted || track.clips.iter().any(|c| c.content.has_audio())
+}
+
+/// 音訊軌標頭的音量滑桿；按兩下回到 100%。
+fn volume_slider(ui: &mut egui::Ui, rect: Rect, id: egui::Id, volume: &mut f64) -> egui::Response {
+    let slider_rect = Rect::from_min_max(rect.min, pos2(rect.right() - 40.0, rect.bottom()));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(id)
+            .max_rect(slider_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.spacing_mut().slider_width = slider_rect.width();
+    // 滑桿粗細取「內文字高」與 `interact_size.y` 較大者，兩者都縮小才能配合標頭。
+    child.style_mut().text_styles.insert(egui::TextStyle::Body, FontId::proportional(10.0));
+    child.spacing_mut().interact_size.y = 12.0;
+    child.spacing_mut().slider_rail_height = 4.0;
+    let before = *volume;
+    // 滑桿預設只感應拖曳，加上點擊才能偵測按兩下與右鍵。
+    let response = child
+        .add(egui::Slider::new(volume, 0.0..=MAX_TRACK_VOLUME).show_value(false))
+        .interact(Sense::click_and_drag());
+    // 右鍵用來開選單，不改變音量。
+    if ui.input(|i| i.pointer.secondary_down() || i.pointer.secondary_released()) {
+        *volume = before;
+    }
+    if response.double_clicked() {
+        *volume = 1.0;
+    }
+    let percent = format!("{:.0}%", *volume * 100.0);
+    ui.painter().text(
+        pos2(rect.right(), rect.center().y),
+        Align2::RIGHT_CENTER,
+        percent,
+        FontId::proportional(12.5),
+        theme::MUTED,
+    );
+    response.on_hover_text("軌道音量（按兩下回到 100%）")
+}
+
 /// 軌道右鍵選單。改名與開關直接修改軌道，其餘操作交給呼叫端。
 fn track_menu(
     response: &egui::Response,
@@ -739,7 +791,9 @@ fn track_menu(
         ui.set_min_width(180.0);
         ui.text_edit_singleline(&mut track.name);
         ui.separator();
-        ui.checkbox(&mut track.muted, "靜音");
+        if shows_mute(track) {
+            ui.checkbox(&mut track.muted, "靜音");
+        }
         if track.kind == TrackKind::Video {
             ui.checkbox(&mut track.hidden, "隱藏畫面");
         }
@@ -885,6 +939,7 @@ fn tracks(
         // 空白處與標頭上的元件按右鍵都開啟軌道選單。
         let mut menu_targets = vec![row_response, name, delete];
 
+        let has_mute = shows_mute(track);
         let mut x = header.left() + 6.0;
         let mut toggle = |ui: &mut egui::Ui, key: &str, on: &mut bool, icon_on: Icon, icon_off: Icon, tip: &str| {
             let rect = Rect::from_min_size(pos2(x, header.bottom() - 28.0), vec2(28.0, 24.0));
@@ -897,11 +952,20 @@ fn tracks(
             }
             menu_targets.push(response);
         };
-        toggle(ui, "mute", &mut track.muted, Icon::VolumeOff, Icon::Volume, "靜音");
+        if has_mute {
+            toggle(ui, "mute", &mut track.muted, Icon::VolumeOff, Icon::Volume, "靜音");
+        }
         if is_video {
             toggle(ui, "hide", &mut track.hidden, Icon::EyeOff, Icon::Eye, "隱藏畫面");
         }
         toggle(ui, "lock", &mut track.locked, Icon::Lock, Icon::Unlock, "鎖定");
+        if !is_video {
+            let rect = Rect::from_min_max(
+                pos2(header.left() + 74.0, header.bottom() - 28.0),
+                pos2(header.right() - 6.0, header.bottom() - 4.0),
+            );
+            menu_targets.push(volume_slider(ui, rect, track_id.with("volume"), &mut track.volume));
+        }
         for response in &menu_targets {
             if let Some(action) = track_menu(response, track, index, count, can_paste) {
                 track_action = Some((index, action));
@@ -924,7 +988,8 @@ fn tracks(
                 || (track.muted && !is_video);
             // 畫面外的列不需要解碼縮圖。
             if ui.is_rect_visible(row) {
-                draw_clip(&painter, &mut app.thumbs, clip, rect, lane, pps, selected, dimmed);
+                let level = track.volume as f32;
+                draw_clip(&painter, &mut app.thumbs, clip, rect, lane, pps, selected, dimmed, level);
             }
 
             let response = ui.interact(visible, ui.scope_id().with(("clip", clip.id)), Sense::click_and_drag());
