@@ -12,3 +12,4 @@ egui.workspace = true
 egui_extras.workspace = true
 rfd.workspace = true
 cpal.workspace = true
+minisign.workspace = true

@@ -7,6 +7,9 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 pub const REPOSITORY: &str = "7Jerrybf/owncut";
+/// 驗證更新檔簽章用的公鑰（minisign 格式的 base64 那一行）。
+/// 對應的私鑰只放在發行者的電腦上，用 `packaging/sign.ps1` 簽署；見 DEVELOPMENT 說明。
+pub const UPDATE_PUBLIC_KEY: &str = "RWTbHlXO1MtsRqfrrYPU8F9btiU+mOX8VLMqz5dlAPyzqtgtj030++c4";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 免安裝版的標記檔，隨 ZIP 一起提供。
 const PORTABLE_MARK: &str = "owncut-portable.txt";
@@ -52,6 +55,8 @@ pub struct Asset {
     pub name: String,
     url: String,
     sha256: String,
+    /// 與發行檔同名加上 `.minisig` 的簽章檔。
+    signature_url: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,13 +102,23 @@ fn newer_release(json: &str, current: &str, install: Install) -> Result<Option<R
     }
     let version = format!("{}.{}.{}", latest.0, latest.1, latest.2);
     let wanted = install.asset_name(&version);
-    // 沒有雜湊就無法驗證，不自動安裝。
-    let asset = api.assets.into_iter().filter(|a| Some(&a.name) == wanted.as_ref()).find_map(|a| {
-        let sha256 = a.digest?.strip_prefix("sha256:")?.to_string();
-        a.browser_download_url.starts_with("https://github.com/").then(|| Asset {
-            name: a.name,
-            url: a.browser_download_url,
-            sha256,
+    // 沒有雜湊或簽章檔就無法驗證，不自動安裝。
+    let signature_name = wanted.as_ref().map(|w| format!("{w}.minisig"));
+    let signature_url = api
+        .assets
+        .iter()
+        .find(|a| Some(&a.name) == signature_name.as_ref())
+        .map(|a| a.browser_download_url.clone());
+    let asset = signature_url.and_then(|signature_url| {
+        api.assets.into_iter().filter(|a| Some(&a.name) == wanted.as_ref()).find_map(|a| {
+            let sha256 = a.digest?.strip_prefix("sha256:")?.to_string();
+            let trusted = |u: &str| u.starts_with("https://github.com/");
+            (trusted(&a.browser_download_url) && trusted(&signature_url)).then(|| Asset {
+                name: a.name,
+                url: a.browser_download_url,
+                sha256,
+                signature_url: signature_url.clone(),
+            })
         })
     });
     Ok(Some(Release { version, page: api.html_url, asset }))
@@ -119,6 +134,13 @@ pub fn check() -> Result<Option<Release>> {
     };
     let json = response.body_mut().read_to_string()?;
     newer_release(&json, CURRENT_VERSION, Install::detect())
+}
+
+/// 用發行者的公鑰驗證 minisign 簽章；公鑰沒設定或簽章不符都會失敗。
+fn verify_signature(public_key: &str, data: &[u8], signature: &str) -> Result<()> {
+    let key = minisign_verify::PublicKey::from_base64(public_key).context("程式內建的更新公鑰無效")?;
+    let signature = minisign_verify::Signature::decode(signature).context("簽章檔格式不正確")?;
+    key.verify(data, &signature, false).context("更新檔的簽章不符，已取消安裝")
 }
 
 fn exe_dir() -> Option<PathBuf> {
@@ -140,6 +162,15 @@ pub fn prepare(release: &Release, task: &Task) -> Result<Prepared> {
     let file = dir.join(&asset.name);
     let label = format!("下載 OwnCut {}", release.version);
     fetch::download_verified(&asset.url, &file, &asset.sha256, &label, task)?;
+    let mut response = ureq::get(&asset.signature_url)
+        .header("User-Agent", fetch::USER_AGENT)
+        .call()
+        .context("無法下載簽章檔")?;
+    let signature = response.body_mut().read_to_string()?;
+    if let Err(e) = verify_signature(UPDATE_PUBLIC_KEY, &std::fs::read(&file)?, &signature) {
+        let _ = std::fs::remove_file(&file);
+        return Err(e);
+    }
     Ok(Prepared { install, file })
 }
 
@@ -243,6 +274,8 @@ mod tests {
         "assets": [
             {"name": "OwnCut-Setup-1.2.0.exe", "digest": "sha256:aa",
              "browser_download_url": "https://github.com/7Jerrybf/owncut/releases/download/v1.2.0/OwnCut-Setup-1.2.0.exe"},
+            {"name": "OwnCut-Setup-1.2.0.exe.minisig",
+             "browser_download_url": "https://github.com/7Jerrybf/owncut/releases/download/v1.2.0/OwnCut-Setup-1.2.0.exe.minisig"},
             {"name": "OwnCut-1.2.0-win64.zip", "digest": null,
              "browser_download_url": "https://github.com/7Jerrybf/owncut/releases/download/v1.2.0/OwnCut-1.2.0-win64.zip"}
         ]
@@ -257,6 +290,25 @@ mod tests {
         assert_eq!(release.version, "1.2.0");
         assert_eq!(release.asset.unwrap().name, "OwnCut-Setup-1.2.0.exe");
         assert_eq!(version_number("v1.2.0-beta"), None);
+    }
+
+    #[test]
+    fn files_without_a_signature_are_not_installed() {
+        let unsigned = JSON.replace(r#""OwnCut-Setup-1.2.0.exe.minisig""#, r#""other""#);
+        assert!(newer_release(&unsigned, "0.1.0", Install::Setup).unwrap().unwrap().asset.is_none());
+    }
+
+    #[test]
+    fn signature_must_match_the_file_and_key() {
+        let minisign::KeyPair { pk, sk } = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let public = |pk: minisign::PublicKey| pk.to_box().unwrap().to_string().lines().nth(1).unwrap().to_string();
+        let data = b"installer bytes";
+        let sig = minisign::sign(None, &sk, &data[..], None, None).unwrap().into_string();
+        assert!(verify_signature(&public(pk.clone()), data, &sig).is_ok());
+        assert!(verify_signature(&public(pk), b"tampered", &sig).is_err());
+        assert!(verify_signature(&public(other.pk), data, &sig).is_err());
+        assert!(verify_signature("UNSET", data, &sig).is_err());
     }
 
     #[test]

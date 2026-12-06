@@ -30,6 +30,8 @@ const HELP: &str = "OwnCut 影片編輯器
   owncut setup [ffmpeg] [deno]           下載缺少的依賴（不指定時兩者都裝）
   owncut setup-ffmpeg                    重新下載 FFmpeg 到 OwnCut 資料夾
   owncut update-ytdlp                    更新 yt-dlp
+  owncut sign-keygen <私鑰檔>             （發行用）產生更新簽章金鑰
+  owncut sign <私鑰檔> <檔案>              （發行用）簽署發行檔
   owncut version                         顯示版本並檢查更新";
 
 /// 取出 `--name value`。
@@ -191,9 +193,49 @@ pub fn run(args: &[String]) -> Result<()> {
                 None => println!("沒有更新的版本"),
             }
         }
+        // 發行用：產生更新簽章金鑰、簽署發行檔。密碼由環境變數 OWNCUT_SIGN_PASSWORD 提供。
+        "sign-keygen" => sign_keygen(Path::new(arg(&args, 0, "私鑰檔")?))?,
+        "sign" => sign_file(Path::new(arg(&args, 0, "私鑰檔")?), Path::new(arg(&args, 1, "要簽署的檔案")?))?,
         "help" | "--help" | "-h" => println!("{HELP}"),
         other => bail!("未知指令：{other}\n\n{HELP}"),
     }
+    Ok(())
+}
+
+fn sign_password() -> Option<String> {
+    std::env::var("OWNCUT_SIGN_PASSWORD").ok().filter(|p| !p.is_empty())
+}
+
+/// 產生簽章金鑰：私鑰（以密碼加密）寫到 `key_file`，公鑰印出來放進 `update.rs`。
+fn sign_keygen(key_file: &Path) -> Result<()> {
+    if key_file.exists() {
+        bail!("{} 已存在，不覆蓋（私鑰遺失或被換掉，已安裝的使用者就收不到更新）", key_file.display());
+    }
+    let password = sign_password().context("請先設定環境變數 OWNCUT_SIGN_PASSWORD（私鑰密碼）")?;
+    let pair = minisign::KeyPair::generate_encrypted_keypair(Some(password))?;
+    if let Some(dir) = key_file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(key_file, pair.sk.to_box(Some("OwnCut update key"))?.to_string())?;
+    let public = pair.pk.to_box()?.to_string();
+    std::fs::write(key_file.with_extension("pub"), &public)?;
+    println!("私鑰：{}（請另外備份，不要進 git）", key_file.display());
+    println!("公鑰（填進 crates/core/src/update.rs 的 UPDATE_PUBLIC_KEY）：");
+    println!("{}", public.lines().nth(1).unwrap_or_default());
+    Ok(())
+}
+
+/// 簽署檔案，簽章寫到「檔名.minisig」。
+fn sign_file(key_file: &Path, file: &Path) -> Result<()> {
+    let text = std::fs::read_to_string(key_file).with_context(|| format!("無法讀取私鑰 {}", key_file.display()))?;
+    let key = minisign::SecretKeyBox::from_string(&text)?.into_secret_key(sign_password())?;
+    let data = std::fs::File::open(file).with_context(|| format!("無法讀取 {}", file.display()))?;
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned());
+    let signature = minisign::sign(None, &key, data, None, name.as_deref())?;
+    let mut out = file.as_os_str().to_owned();
+    out.push(".minisig");
+    std::fs::write(&out, signature.into_string())?;
+    println!("已簽署 {}", file.display());
     Ok(())
 }
 
