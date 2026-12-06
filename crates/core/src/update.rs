@@ -149,10 +149,20 @@ impl Prepared {
         match self.install {
             Install::Setup => {
                 // 安裝程式完成後會自行啟動新版本。
-                std::process::Command::new(&self.file)
-                    .args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS"])
-                    .spawn()
-                    .context("無法啟動安裝程式")?;
+                // 介面程式沒有主控台，標準輸入輸出必須明確指定，否則 Windows 可能拒絕建立行程
+                // （os error 50）。直接啟動失敗時改由 shell 啟動。
+                const ARGS: [&str; 4] = ["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS"];
+                let mut direct = ffmpeg::command(&self.file);
+                direct.args(ARGS).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+                if let Err(first) = direct.spawn() {
+                    let mut shell = ffmpeg::command("cmd");
+                    shell.args(["/C", "start", "", "/B"]).arg(&self.file).args(ARGS);
+                    shell
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .with_context(|| format!("無法啟動安裝程式（{first}）"))?;
+                }
             }
             Install::Portable => {
                 let dir = exe_dir().context("找不到程式位置")?;
