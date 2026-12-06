@@ -77,12 +77,16 @@ impl Renderer {
         let tr = &clip.transform;
         let scale = tr.scale.at(local).max(0.0) * anim.scale;
         let opacity = tr.opacity.at(local).clamp(0.0, 1.0) * anim.opacity;
-        if scale <= 1e-4 || opacity <= 1e-3 || anim.wipe <= 0.0 {
+        let stretch = tr.stretch.at(local).max(0.0);
+        if stretch <= 1e-3 || scale <= 1e-4 || opacity <= 1e-3 || anim.wipe <= 0.0 {
             return Ok(());
         }
         let (w, h) = (canvas.width as f64, canvas.height as f64);
         // 解碼尺寸取整段最大縮放，避免縮放動畫過程中不斷重啟解碼器。
         let mut peak = tr.scale.keys.iter().map(|k| k.v).reduce(f64::max).unwrap_or(tr.scale.value).max(0.05);
+        // 向上拉伸時高度會超過等比例的大小，解碼尺寸要跟著加大。
+        let tallest = tr.stretch.keys.iter().map(|k| k.v).reduce(f64::max).unwrap_or(tr.stretch.value);
+        peak *= tallest.max(1.0);
         if self.stable_decode {
             // 取 2 的次方（至少 0.25）。
             peak = peak.max(0.25).log2().ceil().exp2();
@@ -157,13 +161,13 @@ impl Renderer {
         let mut cx = w / 2.0 + (tr.x.at(local) + anim.dx) * w;
         let mut cy = h / 2.0 + (tr.y.at(local) + anim.dy) * h;
         let rotation = tr.rotation.at(local) + anim.rotation;
-        if rotation == 0.0 && (final_scale - 1.0).abs() < 1e-3 {
+        if rotation == 0.0 && (final_scale - 1.0).abs() < 1e-3 && (stretch - 1.0).abs() < 1e-3 {
             // 靜止圖層對齊整數像素，畫面較銳利。
             cx = (cx - layer.width as f64 / 2.0).round() + layer.width as f64 / 2.0;
             cy = (cy - layer.height as f64 / 2.0).round() + layer.height as f64 / 2.0;
         }
         let snapped = if (final_scale - 1.0).abs() < 1e-3 { 1.0 } else { final_scale };
-        canvas.composite(&layer, Placement { cx, cy, scale: snapped, rotation, opacity, wipe: anim.wipe });
+        canvas.composite(&layer, Placement { cx, cy, scale: snapped, stretch, rotation, opacity, wipe: anim.wipe });
         Ok(())
     }
 

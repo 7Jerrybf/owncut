@@ -32,6 +32,25 @@ fn animated_row(
     range: std::ops::RangeInclusive<f64>,
     speed: f64,
 ) {
+    animated_row_with(ui, label, value, local, range, speed, None);
+}
+
+/// 把倍率顯示成百分比（1.0 → 100%），可拖曳或直接輸入，精度 1%。
+fn percent(drag: DragValue<'_>) -> DragValue<'_> {
+    drag.custom_formatter(|v, _| format!("{:.0}", v * 100.0))
+        .custom_parser(|s| s.trim().trim_end_matches('%').trim().parse::<f64>().ok().map(|p| p / 100.0))
+        .suffix("%")
+}
+
+fn animated_row_with(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut Animated,
+    local: f64,
+    range: std::ops::RangeInclusive<f64>,
+    speed: f64,
+    style: Option<for<'a> fn(DragValue<'a>) -> DragValue<'a>>,
+) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
         let on_key = value.key_index(local);
@@ -48,7 +67,10 @@ fn animated_row(
             ui.label(label);
         });
         let mut v = value.at(local);
-        let drag = DragValue::new(&mut v).range(range).speed(speed).max_decimals(3);
+        let mut drag = DragValue::new(&mut v).range(range).speed(speed).max_decimals(3);
+        if let Some(style) = style {
+            drag = style(drag);
+        }
         if ui.add_sized(vec2(74.0, 28.0), drag).changed() {
             value.edit(local, v);
         }
@@ -152,7 +174,7 @@ fn animation_section(ui: &mut egui::Ui, a: &mut Animations) {
 
 fn sound_section(ui: &mut egui::Ui, clip: &mut Clip, local: f64) {
     ui.checkbox(&mut clip.muted, "靜音此片段");
-    animated_row(ui, "音量", &mut clip.volume, local, 0.0..=4.0, 0.01);
+    animated_row_with(ui, "音量", &mut clip.volume, local, 0.0..=4.0, 0.01, Some(percent));
     ui.add(Slider::new(&mut clip.fade_in, 0.0..=10.0).text("淡入（秒）"));
     ui.add(Slider::new(&mut clip.fade_out, 0.0..=10.0).text("淡出（秒）"));
 }
@@ -449,6 +471,7 @@ fn batch_transform(app: &mut App, ui: &mut egui::Ui) {
             ("水平", "x", -3.0..=3.0, 0.002),
             ("垂直", "y", -3.0..=3.0, 0.002),
             ("縮放", "scale", 0.0..=10.0, 0.005),
+            ("高度比", "stretch", 0.05..=20.0, 0.005),
             ("旋轉", "rotation", -3600.0..=3600.0, 0.5),
             ("透明度", "opacity", 0.0..=1.0, 0.005),
         ] {
@@ -490,7 +513,13 @@ fn batch_sound(app: &mut App, ui: &mut egui::Ui) {
         spread(app, &ids, &template.muted, &muted, |c, v| c.muted = v);
         let before = template.volume.at(local(&template));
         let mut volume = before;
-        ui.add(Slider::new(&mut volume, 0.0..=4.0).text("音量"));
+        ui.add(
+            Slider::new(&mut volume, 0.0..=4.0)
+                .step_by(0.01)
+                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                .custom_parser(|s| s.trim().trim_end_matches('%').trim().parse::<f64>().ok().map(|p| p / 100.0))
+                .text("音量"),
+        );
         spread(app, &ids, &before, &volume, |c, v| {
             let at = local(c);
             c.volume.edit(at, v);
@@ -650,6 +679,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             animated_row(ui, "水平", &mut t.x, local, -3.0..=3.0, 0.002);
             animated_row(ui, "垂直", &mut t.y, local, -3.0..=3.0, 0.002);
             animated_row(ui, "縮放", &mut t.scale, local, 0.0..=10.0, 0.005);
+            animated_row(ui, "高度比", &mut t.stretch, local, 0.05..=20.0, 0.005);
             animated_row(ui, "旋轉", &mut t.rotation, local, -3600.0..=3600.0, 0.5);
             animated_row(ui, "透明度", &mut t.opacity, local, 0.0..=1.0, 0.005);
             if ui.button("重設").clicked() {

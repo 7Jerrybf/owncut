@@ -93,9 +93,16 @@ pub struct Transform {
     pub x: Animated,
     pub y: Animated,
     pub scale: Animated,
+    /// 高度相對寬度的倍率（1.0＝維持原比例），讓圖片可以自由拉伸變形。
+    #[serde(default = "unit")]
+    pub stretch: Animated,
     /// 順時針角度。
     pub rotation: Animated,
     pub opacity: Animated,
+}
+
+fn unit() -> Animated {
+    Animated::new(1.0)
 }
 
 impl Default for Transform {
@@ -104,6 +111,7 @@ impl Default for Transform {
             x: Animated::new(0.0),
             y: Animated::new(0.0),
             scale: Animated::new(1.0),
+            stretch: Animated::new(1.0),
             rotation: Animated::new(0.0),
             opacity: Animated::new(1.0),
         }
@@ -215,7 +223,7 @@ impl Clip {
 
     fn animated_mut(&mut self) -> impl Iterator<Item = &mut Animated> {
         let t = &mut self.transform;
-        [&mut t.x, &mut t.y, &mut t.scale, &mut t.rotation, &mut t.opacity, &mut self.volume]
+        [&mut t.x, &mut t.y, &mut t.scale, &mut t.stretch, &mut t.rotation, &mut t.opacity, &mut self.volume]
             .into_iter()
             .chain(self.effects.iter_mut().map(|e| &mut e.amount))
     }
@@ -226,6 +234,7 @@ impl Clip {
             "x" => &mut self.transform.x,
             "y" => &mut self.transform.y,
             "scale" => &mut self.transform.scale,
+            "stretch" => &mut self.transform.stretch,
             "rotation" => &mut self.transform.rotation,
             "opacity" => &mut self.transform.opacity,
             "volume" => &mut self.volume,

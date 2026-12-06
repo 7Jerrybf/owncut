@@ -17,6 +17,9 @@ pub fn top_bar(app: &mut App, ui: &mut egui::Ui) {
         if ui.add(icons::labeled(Icon::FilePlus, "新專案")).clicked() && app.confirm_discard() {
             app.reset_to(Project::default(), None);
             app.panels.media.clear();
+            if app.persist {
+                super::session::remember(None);
+            }
         }
         if ui.add(icons::labeled(Icon::Folder, "開啟")).on_hover_text("Ctrl+O").clicked() {
             app.open_dialog();
@@ -26,6 +29,10 @@ pub fn top_bar(app: &mut App, ui: &mut egui::Ui) {
         }
         if ui.add(icons::button(Icon::SaveAs)).on_hover_text("另存新檔（Ctrl+Shift+S）").clicked() {
             app.save(true);
+        }
+        let backup = format!("開啟自動備份資料夾\n編輯中每 {} 秒自動備份，下次啟動會自動還原。\n{}", super::session::AUTOSAVE_SECS, super::session::dir().display());
+        if ui.add(icons::button(Icon::Folder)).on_hover_text(backup).clicked() {
+            super::session::reveal();
         }
         ui.separator();
         if ui.add_enabled(!app.undo.is_empty(), icons::button(Icon::Undo)).on_hover_text("復原（Ctrl+Z）").clicked() {

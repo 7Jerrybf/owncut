@@ -101,7 +101,7 @@ impl Host {
         }
         self.with_clip(id, |c| {
             match prop {
-                "x" | "y" | "scale" | "rotation" | "opacity" | "volume" => {
+                "x" | "y" | "scale" | "stretch" | "rotation" | "opacity" | "volume" => {
                     let a = c.property_mut(prop).context("沒有這個屬性")?;
                     a.keys.clear();
                     a.value = num(&value)?;

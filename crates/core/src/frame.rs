@@ -17,6 +17,8 @@ pub struct Placement {
     pub cy: f64,
     /// 圖層像素到畫布像素的倍率。
     pub scale: f64,
+    /// 高度額外倍率（1.0＝等比例）。
+    pub stretch: f64,
     /// 順時針角度。
     pub rotation: f64,
     pub opacity: f64,
@@ -74,13 +76,13 @@ impl Frame {
     /// 將 `layer` 依 `place` 疊到自身（畫布，視為不透明）。
     pub fn composite(&mut self, layer: &Frame, place: Placement) {
         let opacity = place.opacity.clamp(0.0, 1.0) as f32;
-        if opacity <= 0.0 || place.scale <= 1e-6 || place.wipe <= 0.0 || layer.width == 0 || layer.height == 0 {
+        if opacity <= 0.0 || place.scale <= 1e-6 || place.stretch <= 1e-6 || place.wipe <= 0.0 || layer.width == 0 || layer.height == 0 {
             return;
         }
         let (sin, cos) = place.rotation.to_radians().sin_cos();
         let (lw, lh) = (layer.width as f64, layer.height as f64);
         // 旋轉後的外接矩形。
-        let (hw, hh) = (lw * place.scale / 2.0, lh * place.scale / 2.0);
+        let (hw, hh) = (lw * place.scale / 2.0, lh * place.scale * place.stretch / 2.0);
         let ext_x = (hw * cos).abs() + (hh * sin).abs();
         let ext_y = (hw * sin).abs() + (hh * cos).abs();
         let x_min = ((place.cx - ext_x).floor() - 1.0).max(0.0) as usize;
@@ -99,6 +101,7 @@ impl Frame {
         let top = place.cy - lh / 2.0;
         let aligned = place.rotation == 0.0
             && (place.scale - 1.0).abs() < 1e-9
+            && (place.stretch - 1.0).abs() < 1e-9
             && (left - left.round()).abs() < 1e-6
             && (top - top.round()).abs() < 1e-6;
         if aligned {
@@ -130,7 +133,7 @@ impl Frame {
             return;
         }
 
-        let inv = 1.0 / place.scale;
+        let (inv, inv_y) = (1.0 / place.scale, 1.0 / (place.scale * place.stretch));
         let wipe_x = lw * place.wipe.min(1.0);
         rows.par_chunks_mut(stride).enumerate().for_each(|(i, row)| {
             let ry = (y_min + i) as f64 + 0.5 - place.cy;
@@ -138,7 +141,7 @@ impl Frame {
                 let rx = x as f64 + 0.5 - place.cx;
                 // 反向旋轉回圖層座標。
                 let lx = (rx * cos + ry * sin) * inv + lw / 2.0;
-                let ly = (-rx * sin + ry * cos) * inv + lh / 2.0;
+                let ly = (-rx * sin + ry * cos) * inv_y + lh / 2.0;
                 if lx < -0.5 || ly < -0.5 || lx > lw + 0.5 || ly > lh + 0.5 || lx > wipe_x {
                     continue;
                 }
@@ -229,7 +232,7 @@ mod tests {
     use super::*;
 
     fn place(cx: f64, cy: f64) -> Placement {
-        Placement { cx, cy, scale: 1.0, rotation: 0.0, opacity: 1.0, wipe: 1.0 }
+        Placement { cx, cy, scale: 1.0, stretch: 1.0, rotation: 0.0, opacity: 1.0, wipe: 1.0 }
     }
 
     #[test]

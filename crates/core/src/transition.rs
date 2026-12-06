@@ -422,6 +422,7 @@ pub fn blend(t: &ClipTransition, from: Frame, to: Frame, progress: f64) -> Frame
                 cx: ax + (w as f64 / 2.0 - ax) * scale,
                 cy: ay + (h as f64 / 2.0 - ay) * scale,
                 scale,
+                stretch: 1.0,
                 rotation: 0.0,
                 opacity: shown,
                 wipe: 1.0,

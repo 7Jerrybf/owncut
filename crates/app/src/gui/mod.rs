@@ -10,6 +10,7 @@ mod panels;
 mod player;
 mod preview;
 mod selection;
+mod session;
 mod theme;
 mod thumbs;
 mod timeline;
@@ -71,6 +72,11 @@ pub struct App {
     environment: updates::Environment,
     message: Option<(String, bool)>,
     allow_close: bool,
+    /// 是否寫入工作階段資料（只有真正的視窗才會，測試不會）。
+    persist: bool,
+    last_autosave: std::time::Instant,
+    /// 最近一次備份的內容，沒變動就不重寫。
+    autosaved: Option<Project>,
 }
 
 pub fn run(open: Option<PathBuf>) -> Result<()> {
@@ -90,8 +96,10 @@ pub fn run(open: Option<PathBuf>) -> Result<()> {
             theme::apply(&cc.egui_ctx);
             let mut app = App::new(cc.egui_ctx.clone());
             app.check_environment(&cc.egui_ctx);
-            if let Some(p) = open {
-                app.load(&p);
+            app.persist = true;
+            match open {
+                Some(p) => app.load(&p),
+                None => app.restore_session(),
             }
             Ok(Box::new(app))
         }),
@@ -142,6 +150,9 @@ impl App {
             environment: Default::default(),
             message: None,
             allow_close: false,
+            persist: false,
+            last_autosave: std::time::Instant::now(),
+            autosaved: None,
         }
     }
 
@@ -517,14 +528,69 @@ impl App {
         self.view = Default::default();
     }
 
-    fn confirm_discard(&self) -> bool {
-        !self.dirty()
-            || rfd::MessageDialog::new()
-                .set_title("尚未儲存")
-                .set_description("目前的變更尚未儲存，確定要放棄嗎？")
-                .set_buttons(rfd::MessageButtons::YesNo)
-                .show()
-                == rfd::MessageDialogResult::Yes
+    fn confirm_discard(&mut self) -> bool {
+        if !self.dirty() {
+            return true;
+        }
+        let yes = rfd::MessageDialog::new()
+            .set_title("尚未儲存")
+            .set_description("目前的變更尚未儲存，確定要放棄嗎？（自動備份的草稿也會一併刪除）")
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show()
+            == rfd::MessageDialogResult::Yes;
+        if yes && self.persist {
+            session::clear_draft();
+            self.autosaved = None;
+        }
+        yes
+    }
+
+    /// 把素材庫換成專案用到的檔案。
+    fn rebuild_media(&mut self, project: &Project) {
+        self.panels.media.clear();
+        for c in project.clips() {
+            if let Some(p) = c.content.path() {
+                self.remember_media(&p.to_path_buf());
+            }
+        }
+    }
+
+    /// 啟動時回到上次的狀態：優先還原未儲存的草稿，否則開啟上次的專案檔。
+    fn restore_session(&mut self) {
+        let last = session::last_path();
+        if let Some(draft) = session::read_draft() {
+            // 以磁碟上的專案作為「已儲存」基準，草稿就會顯示為未儲存的變更。
+            let baseline = last.as_deref().and_then(|p| Project::load(p).ok());
+            self.rebuild_media(&draft);
+            self.reset_to(draft.clone(), last.filter(|_| baseline.is_some()));
+            self.saved = baseline.unwrap_or_default();
+            self.autosaved = Some(draft);
+            self.status(format!("已還原上次未儲存的編輯（備份在 {}）", session::draft_path().display()));
+        } else if let Some(path) = last {
+            self.load(&path);
+        }
+    }
+
+    /// 定時備份未儲存的編輯；回到已儲存的狀態時刪除草稿。
+    fn autosave(&mut self, ctx: &egui::Context) {
+        if !self.persist {
+            return;
+        }
+        if !self.dirty() {
+            if self.autosaved.take().is_some() {
+                session::clear_draft();
+            }
+            return;
+        }
+        let interval = std::time::Duration::from_secs(session::AUTOSAVE_SECS);
+        let busy = ctx.input(|i| i.pointer.any_down());
+        if self.last_autosave.elapsed() >= interval && !busy && self.autosaved.as_ref() != Some(&self.project) {
+            self.last_autosave = std::time::Instant::now();
+            if session::write_draft(&self.project).is_ok() {
+                self.autosaved = Some(self.project.clone());
+            }
+        }
+        ctx.request_repaint_after(interval);
     }
 
     fn load(&mut self, path: &Path) {
@@ -535,6 +601,9 @@ impl App {
                 self.panels.media.clear();
                 for m in media {
                     self.remember_media(&m);
+                }
+                if self.persist {
+                    session::remember(Some(path));
                 }
                 self.status(format!("已開啟 {}", path.display()));
             }
@@ -562,6 +631,11 @@ impl App {
         match self.project.save(&path) {
             Ok(()) => {
                 self.saved = self.project.clone();
+                if self.persist {
+                    session::remember(Some(&path));
+                    session::clear_draft();
+                    self.autosaved = None;
+                }
                 self.status(format!("已儲存 {}", path.display()));
                 self.path = Some(path);
             }
@@ -879,6 +953,7 @@ impl eframe::App for App {
         }
 
         self.thumbs.update();
+        self.autosave(&ctx);
         self.layout(ui);
         panels::export_window(self, &ctx);
         updates::ffmpeg_window(self, &ctx);
