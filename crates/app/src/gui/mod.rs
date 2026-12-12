@@ -378,6 +378,7 @@ impl App {
         }
         let name = effect.kind.label();
         if applied + updated > 0 {
+            self.panels.inspector_tab = inspector::InspectorTab::Effects;
             let note = if skipped > 0 { format!("（略過 {skipped} 個音訊或鎖定的片段）") } else { String::new() };
             self.status(format!("已套用「{name}」到 {} 個片段{note}", applied + updated));
         } else if present > 0 {
@@ -410,6 +411,7 @@ impl App {
 
     /// 停在片段開頭轉場的中段，讓預覽畫面直接反映參數調整。
     fn show_transition(&mut self, id: u64) {
+        self.panels.inspector_tab = inspector::InspectorTab::Animation;
         let span = self.project.find(id).and_then(|(t, c)| {
             let track = &self.project.tracks[t];
             track.transition_span(&track.clips[c])
@@ -869,7 +871,7 @@ impl App {
         let project = &self.project;
         self.selected.retain(|&id| project.clip(id).is_some());
         egui::Panel::top("menu")
-            .exact_size(56.0)
+            .exact_size(52.0)
             .frame(theme::panel(theme::PANEL, 10))
             .show(ui, |ui| chrome::top_bar(self, ui));
         egui::Panel::bottom("status").frame(theme::panel(theme::BG, 6)).show(ui, |ui| chrome::status_bar(self, ui));

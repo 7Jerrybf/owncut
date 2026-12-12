@@ -1,6 +1,7 @@
 //! 左側功能面板與匯出視窗。
 
 use super::icons::{self, Icon};
+use super::inspector::InspectorTab;
 use super::library::{self, Library};
 use super::selection::Selection;
 use super::theme;
@@ -30,6 +31,10 @@ pub enum Tab {
 
 pub struct Panels {
     pub tab: Tab,
+    /// 右側屬性面板目前的分頁。
+    pub inspector_tab: InspectorTab,
+    /// 媒體庫的搜尋字串。
+    pub search: String,
     pub media: Vec<PathBuf>,
     pub media_selected: Selection<PathBuf>,
     pub library: Library,
@@ -50,6 +55,8 @@ impl Default for Panels {
     fn default() -> Self {
         Self {
             tab: Tab::Media,
+            inspector_tab: InspectorTab::Picture,
+            search: String::new(),
             media: Vec::new(),
             media_selected: Default::default(),
             library: Default::default(),
@@ -177,7 +184,7 @@ fn format_size(bytes: u64) -> String {
 
 /// 佔滿面板寬度的主要動作按鈕。
 fn wide_primary(ui: &mut egui::Ui, enabled: bool, icon: Icon, text: &str) -> bool {
-    let button = theme::primary(icons::labeled(icon, text)).min_size(vec2(ui.available_width(), 42.0));
+    let button = theme::primary(icon, text).min_size(vec2(ui.available_width(), 38.0));
     ui.add_enabled(enabled, button).clicked()
 }
 
@@ -195,7 +202,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         Tab::Subtitle => "字幕",
         Tab::Speech => "文字轉語音",
     };
-    ui.heading(title);
+    ui.horizontal(|ui| {
+        ui.heading(title);
+        if app.panels.tab == Tab::Media {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(icons::labeled(Icon::Plus, "匯入素材")).on_hover_text("Ctrl+I").clicked() {
+                    app.import_dialog();
+                }
+            });
+        }
+    });
     ui.add_space(4.0);
     // 預覽與參數固定在上方，清單在下方捲動。
     match app.panels.tab {
@@ -256,7 +272,7 @@ fn media_card(app: &mut App, ui: &mut egui::Ui, path: &PathBuf, width: f32) -> O
         ui.painter().rect_filled(picture, 8.0, theme::ACCENT.gamma_multiply(0.22));
         let mark = Rect::from_min_size(picture.min + vec2(6.0, 6.0), vec2(20.0, 20.0));
         ui.painter().circle_filled(mark.center(), 10.0, theme::ACCENT);
-        icons::image(Icon::Check, 14.0).tint(Color32::WHITE).paint_at(ui, mark.shrink(3.0));
+        icons::image(Icon::Check, 14.0).tint(theme::ON_ACCENT).paint_at(ui, mark.shrink(3.0));
     }
     let border = if selected {
         Stroke::new(2.5, theme::ACCENT)
@@ -279,9 +295,10 @@ fn media_card(app: &mut App, ui: &mut egui::Ui, path: &PathBuf, width: f32) -> O
     // 右下角的加入按鈕（整張卡片按兩下也可以）。
     let plus = Rect::from_min_size(picture.right_bottom() - vec2(36.0, 36.0), vec2(30.0, 30.0));
     let plus_response = ui.interact(plus, response.id.with("add"), Sense::click());
-    let fill = if plus_response.hovered() { theme::ACCENT } else { Color32::from_black_alpha(190) };
+    let hot = plus_response.hovered();
+    let fill = if hot { theme::ACCENT } else { Color32::from_black_alpha(190) };
     ui.painter().circle_filled(plus.center(), 15.0, fill);
-    icons::image(Icon::Plus, 18.0).tint(Color32::WHITE).paint_at(ui, plus.shrink(6.0));
+    icons::image(Icon::Plus, 18.0).tint(if hot { theme::ON_ACCENT } else { Color32::WHITE }).paint_at(ui, plus.shrink(6.0));
 
     let mut action = None;
     if plus_response.on_hover_text(format!("加到播放點{suffix}")).clicked() || response.double_clicked() {
@@ -318,18 +335,21 @@ fn remove_media(app: &mut App, targets: &[PathBuf]) {
 }
 
 fn media(app: &mut App, ui: &mut egui::Ui) {
-    if wide_primary(ui, true, Icon::Plus, "匯入素材") {
-        app.import_dialog();
-    }
-    hint(ui, "可拖放檔案進視窗。Ctrl／Shift＋點擊可多選，按＋或按兩下加到播放點。");
-    ui.add_space(4.0);
-    let files = app.panels.media.clone();
+    ui.add(
+        egui::TextEdit::singleline(&mut app.panels.search)
+            .hint_text("搜尋素材")
+            .margin(vec2(10.0, 6.0))
+            .desired_width(f32::INFINITY),
+    );
+    let query = app.panels.search.trim().to_lowercase();
+    let matches = |p: &PathBuf| p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains(&query));
+    let files: Vec<PathBuf> = app.panels.media.iter().filter(|p| query.is_empty() || matches(p)).cloned().collect();
     if let Some(first) = app.panels.media_selected.primary() {
         let targets = card_targets(app, &first);
         theme::card(ui, |ui| {
             ui.label(egui::RichText::new(format!("已選 {} 個素材", targets.len())).strong());
             ui.horizontal_wrapped(|ui| {
-                if ui.add(theme::primary(icons::labeled(Icon::Plus, "依序加入"))).clicked() {
+                if ui.add(theme::primary(Icon::Plus, "依序加入")).clicked() {
                     app.add_to_timeline(&targets);
                 }
                 if ui.add(icons::labeled(Icon::Trash, "移除")).on_hover_text("只從清單移除，不刪除檔案").clicked() {
@@ -352,6 +372,11 @@ fn media(app: &mut App, ui: &mut egui::Ui) {
             }
         }
     });
+    if files.is_empty() && !app.panels.media.is_empty() {
+        hint(ui, "找不到符合的素材。");
+    }
+    ui.add_space(4.0);
+    hint(ui, "可拖放檔案進視窗。Ctrl／Shift＋點擊可多選，按＋或按兩下加到播放點。");
     let Some((path, action)) = pending else { return };
     match action {
         CardAction::Click(modifiers) => app.panels.media_selected.click(path, modifiers, |a, b| {
@@ -605,129 +630,48 @@ fn speech(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+/// 匯出欄位的一列：左側標題，右側的選項可換行。
+fn field(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(vec2(84.0, 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_min_width(84.0);
+            ui.label(egui::RichText::new(label).color(theme::MUTED));
+        });
+        ui.vertical(|ui| ui.horizontal_wrapped(add));
+    });
+}
+
 /// 平台以外的畫面、格式與大小設定。
 fn export_fields(ui: &mut egui::Ui, form: &mut ExportForm, project: &Project) {
-    let row = |ui: &mut egui::Ui, label: &str| {
-        ui.label(egui::RichText::new(label).strong());
-    };
-    egui::Grid::new("export_fields").num_columns(2).spacing(vec2(14.0, 8.0)).show(ui, |ui| {
-        row(ui, "格式");
-        egui::ComboBox::from_id_salt("export_format").width(220.0).selected_text(form.format.label()).show_ui(ui, |ui| {
-            for f in Format::ALL {
-                ui.selectable_value(&mut form.format, f, f.label());
-            }
-        });
-        ui.end_row();
-        if !form.format.codecs().is_empty() && !form.format.codecs().contains(&form.codec) {
-            form.codec = form.format.default_codec();
+    field(ui, "格式", |ui| {
+        for f in Format::ALL {
+            ui.selectable_value(&mut form.format, f, f.label());
         }
-        if !form.format.has_video() {
-            return;
-        }
-
-        row(ui, "畫面比例");
-        let name = |a: Aspect| match a {
-            Aspect::Project => format!("跟專案（{}×{}）", project.width, project.height),
-            Aspect::Ratio(w, h) => format!("{w}:{h}"),
-            Aspect::Custom => "自訂尺寸".into(),
-        };
-        let before = form.aspect;
-        egui::ComboBox::from_id_salt("export_aspect").width(220.0).selected_text(name(form.aspect)).show_ui(ui, |ui| {
-            let ratios = ASPECTS.map(|(w, h)| Aspect::Ratio(w, h));
-            for a in [Aspect::Project].into_iter().chain(ratios).chain([Aspect::Custom]) {
-                ui.selectable_value(&mut form.aspect, a, name(a));
-            }
-        });
-        // 切到自訂時從目前尺寸開始改。
-        if form.aspect == Aspect::Custom && before != Aspect::Custom {
-            let previous = ExportForm { aspect: before, ..form.clone() };
-            form.custom = previous.size(project);
-        }
-        ui.end_row();
-
-        row(ui, "解析度");
-        if form.aspect == Aspect::Custom {
-            ui.horizontal(|ui| {
-                ui.add(egui::DragValue::new(&mut form.custom.0).range(16..=8192).speed(2));
-                ui.label("×");
-                ui.add(egui::DragValue::new(&mut form.custom.1).range(16..=8192).speed(2));
-            });
-        } else {
-            let text = |short: u32| {
-                let (w, h) = ExportForm { short, ..form.clone() }.size(project);
-                let label = PRESETS.iter().find(|p| p.2 == short).map_or("自訂", |p| p.1);
-                format!("{label}　{w}×{h}")
-            };
-            let options: Vec<(u32, String)> = PRESETS.iter().map(|p| (p.2, text(p.2))).collect();
-            let selected = text(form.short);
-            egui::ComboBox::from_id_salt("export_short").width(220.0).selected_text(selected).show_ui(ui, |ui| {
-                for (value, label) in options {
-                    ui.selectable_value(&mut form.short, value, label);
-                }
-            });
-        }
-        ui.end_row();
-
-        let (w, h) = form.size(project);
-        // 比例明顯不同時才需要選擇補黑邊或裁切。
-        if (w as f64 / h as f64 - project.width as f64 / project.height as f64).abs() > 0.01 {
-            row(ui, "比例不同時");
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut form.fit, Fit::Pad, "補黑邊");
-                ui.radio_value(&mut form.fit, Fit::Crop, "裁切填滿");
-            });
-            ui.end_row();
-        }
-
-        row(ui, "影格率");
-        let default = if form.format == Format::Gif { project.fps.min(GIF_FPS) } else { project.fps };
-        let name = |fps: Option<f64>| fps.map_or(format!("自動（{default}）"), |f| format!("{f}"));
-        egui::ComboBox::from_id_salt("export_fps").width(220.0).selected_text(name(form.fps)).show_ui(ui, |ui| {
-            let choices: &[f64] = if form.format == Format::Gif {
-                &[10.0, 15.0, 24.0, 30.0]
-            } else {
-                &[24.0, 25.0, 30.0, 50.0, 60.0]
-            };
-            for fps in [None].into_iter().chain(choices.iter().map(|&f| Some(f))) {
-                ui.selectable_value(&mut form.fps, fps, name(fps));
-            }
-        });
-        if form.format == Format::Gif {
-            form.fps = form.fps.map(|f| f.min(50.0));
-        }
-        ui.end_row();
-
-        if form.format.codecs().is_empty() {
-            return;
-        }
-        row(ui, "編碼");
-        egui::ComboBox::from_id_salt("export_codec").width(220.0).selected_text(form.codec.label()).show_ui(ui, |ui| {
-            for &c in form.format.codecs() {
-                ui.selectable_value(&mut form.codec, c, c.label());
-            }
-        });
-        ui.end_row();
     });
-
+    if !form.format.codecs().is_empty() && !form.format.codecs().contains(&form.codec) {
+        form.codec = form.format.default_codec();
+    }
+    if form.format.has_video() {
+        video_fields(ui, form, project);
+    }
     if form.format.supports_target_size() {
         if form.codec.has_hardware() {
             ui.checkbox(&mut form.hardware, "NVIDIA 硬體編碼（不支援時自動改用 CPU）");
         }
         ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("檔案大小").strong());
-            ui.radio_value(&mut form.by_size, false, "依畫質");
-            ui.radio_value(&mut form.by_size, true, "指定大小");
+        field(ui, "檔案大小", |ui| {
+            ui.selectable_value(&mut form.by_size, false, "依畫質");
+            ui.selectable_value(&mut form.by_size, true, "指定大小");
         });
         if form.by_size {
-            ui.horizontal(|ui| {
+            field(ui, "目標", |ui| {
                 ui.add(egui::DragValue::new(&mut form.target_mb).range(0.5..=100_000.0).speed(0.5).suffix(" MB"));
                 for mb in [10.0, 25.0, 50.0, 100.0] {
                     ui.selectable_value(&mut form.target_mb, mb, format!("{mb}"));
                 }
             });
         } else {
-            ui.horizontal(|ui| {
+            field(ui, "畫質", |ui| {
                 for (label, q) in [("高畫質", 18), ("標準", 23), ("小檔案", 28)] {
                     ui.selectable_value(&mut form.quality, q, label);
                 }
@@ -736,12 +680,108 @@ fn export_fields(ui: &mut egui::Ui, form: &mut ExportForm, project: &Project) {
         }
     }
     if !matches!(form.format, Format::Gif | Format::Wav) {
-        ui.horizontal(|ui| {
-            ui.label("聲音位元率");
+        field(ui, "聲音位元率", |ui| {
             for kbps in [96, 128, 192, 320] {
                 ui.selectable_value(&mut form.audio_kbps, kbps, format!("{kbps}k"));
             }
         });
+    }
+}
+
+/// 有畫面的格式才需要的欄位。
+fn video_fields(ui: &mut egui::Ui, form: &mut ExportForm, project: &Project) {
+    let name = |a: Aspect| match a {
+        Aspect::Project => "跟專案".to_string(),
+        Aspect::Ratio(w, h) => format!("{w}:{h}"),
+        Aspect::Custom => "自訂".into(),
+    };
+    let before = form.aspect;
+    field(ui, "畫面比例", |ui| {
+        let ratios = ASPECTS.map(|(w, h)| Aspect::Ratio(w, h));
+        for a in [Aspect::Project].into_iter().chain(ratios).chain([Aspect::Custom]) {
+            ui.selectable_value(&mut form.aspect, a, name(a));
+        }
+    });
+    // 切到自訂時從目前尺寸開始改。
+    if form.aspect == Aspect::Custom && before != Aspect::Custom {
+        let previous = ExportForm { aspect: before, ..form.clone() };
+        form.custom = previous.size(project);
+    }
+
+    field(ui, "解析度", |ui| {
+        if form.aspect == Aspect::Custom {
+            ui.add(egui::DragValue::new(&mut form.custom.0).range(16..=8192).speed(2));
+            ui.label("×");
+            ui.add(egui::DragValue::new(&mut form.custom.1).range(16..=8192).speed(2));
+        } else {
+            for p in PRESETS.iter() {
+                ui.selectable_value(&mut form.short, p.2, p.1);
+            }
+            let (w, h) = form.size(project);
+            ui.label(egui::RichText::new(format!("{w}×{h}")).small().color(theme::MUTED));
+        }
+    });
+
+    let (w, h) = form.size(project);
+    // 比例明顯不同時才需要選擇補黑邊或裁切。
+    if (w as f64 / h as f64 - project.width as f64 / project.height as f64).abs() > 0.01 {
+        field(ui, "比例不同時", |ui| {
+            ui.selectable_value(&mut form.fit, Fit::Pad, "補黑邊");
+            ui.selectable_value(&mut form.fit, Fit::Crop, "裁切填滿");
+        });
+    }
+
+    let default = if form.format == Format::Gif { project.fps.min(GIF_FPS) } else { project.fps };
+    field(ui, "影格率", |ui| {
+        let choices: &[f64] =
+            if form.format == Format::Gif { &[10.0, 15.0, 24.0, 30.0] } else { &[24.0, 25.0, 30.0, 50.0, 60.0] };
+        ui.selectable_value(&mut form.fps, None, format!("自動（{default}）"));
+        for &f in choices {
+            ui.selectable_value(&mut form.fps, Some(f), format!("{f}"));
+        }
+    });
+    if form.format == Format::Gif {
+        form.fps = form.fps.map(|f| f.min(50.0));
+    }
+
+    if !form.format.codecs().is_empty() {
+        field(ui, "編碼", |ui| {
+            for &c in form.format.codecs() {
+                ui.selectable_value(&mut form.codec, c, c.label());
+            }
+        });
+    }
+}
+
+/// 左側的平台預設清單。
+fn platform_list(ui: &mut egui::Ui, form: &mut ExportForm, project: &Project) {
+    ui.label(egui::RichText::new("平台預設").small().color(theme::MUTED));
+    let width = ui.available_width();
+    let mut chosen = form.platform;
+    for p in std::iter::once(None).chain(Platform::ALL.into_iter().map(Some)) {
+        // 規格由套用預設後的實際設定算出。
+        let spec = p.map_or_else(
+            || "自行調整右側設定".to_string(),
+            |p| {
+                let mut preview = form.clone();
+                preview.apply(p, project);
+                let (w, h) = preview.size(project);
+                format!("{w}×{h} · {}", p.format().extension().to_uppercase())
+            },
+        );
+        let mut job = egui::text::LayoutJob::default();
+        let title = p.map_or("自訂", Platform::label);
+        job.append(title, 0.0, egui::TextFormat::simple(FontId::proportional(14.0), theme::TEXT));
+        job.append(&format!("\n{spec}"), 0.0, egui::TextFormat::simple(FontId::proportional(12.0), theme::MUTED));
+        let button = egui::Button::selectable(chosen == p, job).wrap().min_size(vec2(width, 46.0));
+        if ui.add(button).clicked() {
+            chosen = p;
+        }
+    }
+    match chosen {
+        Some(p) if form.platform != Some(p) => form.apply(p, project),
+        None => form.platform = None,
+        _ => {}
     }
 }
 
@@ -755,41 +795,38 @@ pub fn export_window(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .default_width(440.0)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .show(ctx, |ui| {
             let form = &mut app.panels.export;
             let project = &app.project;
             // 內容可捲動，匯出按鈕固定在下方。
-            let height = (ui.ctx().content_rect().height() - 260.0).max(200.0);
-            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("平台預設").strong());
-                    let name = |p: Option<Platform>| p.map_or("自訂", Platform::label);
-                    let mut chosen = form.platform;
-                    egui::ComboBox::from_id_salt("export_platform")
-                        .width(240.0)
-                        .selected_text(name(chosen))
-                        .show_ui(ui, |ui| {
-                            for p in Platform::ALL {
-                                ui.selectable_value(&mut chosen, Some(p), p.label());
-                            }
-                        });
-                    if let Some(p) = chosen.filter(|&p| form.platform != Some(p)) {
-                        form.apply(p, project);
-                    }
+            let height = (ui.ctx().content_rect().height() - 260.0).clamp(200.0, 520.0);
+            ui.horizontal_top(|ui| {
+                // 固定高度，直向分隔線才不會把視窗撐到超出畫面。
+                ui.set_height(height);
+                ui.vertical(|ui| {
+                    ui.set_width(230.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("export_platforms")
+                        .max_height(height)
+                        .show(ui, |ui| platform_list(ui, form, project));
                 });
                 ui.separator();
-                let before = form.settings(project);
-                export_fields(ui, form, project);
-                // 手動改過設定就不再算是平台預設（只改黑邊／裁切與硬體編碼除外）。
-                let after = form.settings(project);
-                let key = |s: &ExportSettings| {
-                    (s.format(), s.width, s.height, s.fps, s.codec, s.quality, s.target_mb, s.audio_kbps)
-                };
-                if key(&before) != key(&after) {
-                    form.platform = None;
-                }
+                ui.vertical(|ui| {
+                    ui.set_width(500.0);
+                    egui::ScrollArea::vertical().id_salt("export_fields").max_height(height).show(ui, |ui| {
+                        let before = form.settings(project);
+                        export_fields(ui, form, project);
+                        // 手動改過設定就不再算是平台預設（只改黑邊／裁切與硬體編碼除外）。
+                        let after = form.settings(project);
+                        let key = |s: &ExportSettings| {
+                            (s.format(), s.width, s.height, s.fps, s.codec, s.quality, s.target_mb, s.audio_kbps)
+                        };
+                        if key(&before) != key(&after) {
+                            form.platform = None;
+                        }
+                    });
+                });
             });
             ui.separator();
 

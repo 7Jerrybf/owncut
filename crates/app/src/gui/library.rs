@@ -1,7 +1,7 @@
 //! 特效與轉場面板：用目前畫面即時預覽、調整參數、拖曳套用。
 
 use super::App;
-use super::icons::{self, Icon};
+use super::icons::Icon;
 use super::theme;
 use eframe::egui::{self, Align2, Color32, ColorImage, FontId, Rect, Sense, Slider, Stroke, StrokeKind, TextureHandle, pos2, vec2};
 use owncut_core::compositor::Renderer;
@@ -352,7 +352,7 @@ pub fn effect_detail(app: &mut App, ui: &mut egui::Ui) {
                 });
             });
         });
-        let button = theme::primary(icons::labeled(Icon::Plus, "套用到選取片段")).min_size(vec2(ui.available_width(), 34.0));
+        let button = theme::primary(Icon::Plus, "套用到選取片段").min_size(vec2(ui.available_width(), 34.0));
         if ui.add_enabled(!app.selected.is_empty(), button).clicked() {
             apply = Some(app.panels.library.drafts[i].clone());
         }
@@ -433,7 +433,7 @@ pub fn transition_detail(app: &mut App, ui: &mut egui::Ui) {
         ui.columns(2, |columns| {
             let width = |ui: &egui::Ui| vec2(ui.available_width(), 34.0);
             let ui = &mut columns[0];
-            let selected = theme::primary(egui::Button::new("套用到選取")).min_size(width(ui));
+            let selected = egui::Button::new(egui::RichText::new("套用到選取").color(theme::ON_ACCENT).strong()).fill(theme::ACCENT).min_size(width(ui));
             if ui.add_enabled(!app.selected.is_empty(), selected).clicked() {
                 apply = Some((chosen, false));
             }

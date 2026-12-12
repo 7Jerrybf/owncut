@@ -76,12 +76,12 @@ pub fn clip_icon(content: &Content, subtitle: bool) -> Icon {
 
 fn clip_color(content: &Content, subtitle: bool) -> Color32 {
     match content {
-        _ if subtitle => Color32::from_rgb(150, 108, 24),
-        Content::Video { .. } => Color32::from_rgb(42, 92, 160),
-        Content::Image { .. } => Color32::from_rgb(34, 124, 116),
-        Content::Audio { .. } => Color32::from_rgb(40, 104, 74),
-        Content::Text(_) => Color32::from_rgb(140, 66, 140),
-        Content::Solid { .. } => Color32::from_rgb(92, 96, 112),
+        _ if subtitle => Color32::from_rgb(107, 86, 40),
+        Content::Video { .. } => Color32::from_rgb(51, 83, 110),
+        Content::Image { .. } => Color32::from_rgb(47, 95, 90),
+        Content::Audio { .. } => Color32::from_rgb(36, 73, 61),
+        Content::Text(_) => Color32::from_rgb(91, 74, 122),
+        Content::Solid { .. } => Color32::from_rgb(74, 77, 87),
     }
 }
 
@@ -261,13 +261,13 @@ fn draw_clip(painter: &egui::Painter, thumbs: &mut Thumbs, clip: &Clip, rect: Re
     if dimmed {
         painter.rect_filled(rect, 6.0, Color32::from_black_alpha(150));
     }
-    let stroke = if selected { Stroke::new(2.5, Color32::WHITE) } else { Stroke::new(1.0, Color32::from_black_alpha(160)) };
+    let stroke = if selected { Stroke::new(2.0, theme::ACCENT) } else { Stroke::new(1.0, Color32::from_black_alpha(160)) };
     painter.rect_stroke(rect, 6.0, stroke, StrokeKind::Inside);
     if selected {
         // 左右裁切把手。
         for x in [rect.left() + 2.0, rect.right() - 7.0] {
             let handle = Rect::from_min_size(pos2(x, rect.center().y - 12.0), vec2(5.0, 24.0));
-            painter.rect_filled(handle, 2.0, Color32::WHITE);
+            painter.rect_filled(handle, 2.0, theme::ACCENT);
         }
         let t = &clip.transform;
         let animated = [&t.x, &t.y, &t.scale, &t.rotation, &t.opacity, &clip.volume]
@@ -286,11 +286,6 @@ fn draw_clip(painter: &egui::Painter, thumbs: &mut Thumbs, clip: &Clip, rect: Re
 
 fn toolbar(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
-        let playing = app.player.is_some();
-        if ui.add(icons::button(if playing { Icon::Pause } else { Icon::Play })).on_hover_text("播放／暫停（空白鍵）").clicked() {
-            app.toggle_play();
-        }
-        ui.separator();
         let selected = !app.selected.is_empty();
         if ui.add_enabled(selected, icons::labeled(Icon::Scissors, "分割")).on_hover_text("在播放點分割（S）").clicked() {
             app.split_selected();
@@ -298,14 +293,15 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         if ui.add_enabled(selected, icons::labeled(Icon::Trash, "刪除")).on_hover_text("Delete").clicked() {
             app.delete_selected(false);
         }
-        if ui.add_enabled(selected, icons::button(Icon::Ripple)).on_hover_text("波紋刪除：後方片段遞補（Shift+Delete）").clicked() {
+        let tip = "後方片段遞補（Shift+Delete）";
+        if ui.add_enabled(selected, icons::labeled(Icon::Ripple, "波紋刪除")).on_hover_text(tip).clicked() {
             app.delete_selected(true);
         }
-        if ui.add_enabled(selected, icons::button(Icon::Copy)).on_hover_text("再製片段（Ctrl+D）").clicked() {
+        if ui.add_enabled(selected, icons::labeled(Icon::Copy, "再製")).on_hover_text("Ctrl+D").clicked() {
             app.duplicate_selected();
         }
         ui.separator();
-        if ui.add(icons::button(Icon::Magnet).selected(app.view.snap)).on_hover_text("吸附開關").clicked() {
+        if ui.add(icons::labeled(Icon::Magnet, "吸附").selected(app.view.snap)).on_hover_text("吸附開關").clicked() {
             app.view.snap = !app.view.snap;
         }
 
@@ -327,6 +323,7 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
             if ui.add(icons::button(Icon::ZoomIn)).on_hover_text("放大（Ctrl+滾輪）").clicked() {
                 app.view.pixels_per_second = (app.view.pixels_per_second * 1.4).min(600.0);
             }
+            ui.spacing_mut().slider_width = 120.0;
             ui.add(egui::Slider::new(&mut app.view.pixels_per_second, 4.0..=600.0).logarithmic(true).show_value(false));
             if ui.add(icons::button(Icon::ZoomOut)).on_hover_text("縮小").clicked() {
                 app.view.pixels_per_second = (app.view.pixels_per_second / 1.4).max(4.0);
@@ -948,7 +945,7 @@ fn tracks(
             let rect = Rect::from_min_size(pos2(x, header.bottom() - 28.0), vec2(28.0, 24.0));
             x += 32.0;
             let icon = if *on { icon_on } else { icon_off };
-            let color = if *on { theme::WARNING } else { theme::MUTED };
+            let color = if *on { theme::ACCENT } else { theme::MUTED };
             let response = header_button(ui, rect, track_id.with(key), icon, color, *on, true, tip);
             if response.clicked() {
                 *on = !*on;

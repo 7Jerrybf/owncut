@@ -5,7 +5,7 @@ use super::theme;
 use super::panels::Tab;
 use super::timeline::clip_icon;
 use super::App;
-use eframe::egui::{self, Color32, DragValue, Slider, vec2};
+use eframe::egui::{self, Align2, Color32, DragValue, FontId, Rect, Sense, Slider, SliderClamping, pos2, vec2};
 use owncut_core::ai::matting::MatteModel;
 use owncut_core::anim::{Animated, Animations, Easing, LoopAnim, Transition};
 use owncut_core::effects::EffectKind;
@@ -14,6 +14,47 @@ use owncut_core::transition::{
     ClipTransition, DEFAULT_SOFTNESS, MAX_HOLD, MAX_LENGTH, MAX_SOFTNESS, MIN_LENGTH, Param, TransitionKind,
 };
 use owncut_core::{Clip, Content, TrackKind};
+
+/// 屬性面板的分頁。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum InspectorTab {
+    Picture,
+    Sound,
+    Animation,
+    Effects,
+}
+
+impl InspectorTab {
+    fn label(self) -> &'static str {
+        match self {
+            InspectorTab::Picture => "畫面",
+            InspectorTab::Sound => "聲音",
+            InspectorTab::Animation => "動畫",
+            InspectorTab::Effects => "特效",
+        }
+    }
+}
+
+/// 畫出分頁列並回傳要顯示的分頁。偏好的分頁不適用時顯示第一個，偏好本身保留。
+fn tab_bar(ui: &mut egui::Ui, preferred: &mut InspectorTab, available: &[InspectorTab]) -> Option<InspectorTab> {
+    let first = *available.first()?;
+    let mut current = if available.contains(preferred) { *preferred } else { first };
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+    let width = row.width() / available.len() as f32;
+    for (index, &tab) in available.iter().enumerate() {
+        let rect = Rect::from_min_size(row.min + vec2(width * index as f32, 0.0), vec2(width, row.height()));
+        let response = ui.interact(rect, ui.scope_id().with(("inspector_tab", index)), Sense::click());
+        if response.clicked() {
+            current = tab;
+            *preferred = tab;
+        }
+        let color = if current == tab || response.hovered() { theme::TEXT } else { theme::MUTED };
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, tab.label(), FontId::proportional(14.5), color);
+        let line = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 2.0), rect.max);
+        ui.painter().rect_filled(line, 0.0, if current == tab { theme::ACCENT } else { theme::BORDER });
+    }
+    Some(current)
+}
 
 /// 不帶底框的小圖示按鈕。
 fn small_icon(ui: &mut egui::Ui, icon: Icon, color: Color32, tip: &str) -> bool {
@@ -51,47 +92,74 @@ fn animated_row_with(
     speed: f64,
     style: Option<for<'a> fn(DragValue<'a>) -> DragValue<'a>>,
 ) {
+    let on_key = value.key_index(local);
+    let mut v = value.at(local);
+    let mut changed = false;
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 5.0;
-        let on_key = value.key_index(local);
+        ui.spacing_mut().item_spacing.x = 6.0;
+        // 內距小一點，圖示按鈕才能維持 26 寬，整列不會撐寬面板。
+        ui.spacing_mut().button_padding = vec2(4.0, 4.0);
+        ui.allocate_ui_with_layout(vec2(48.0, 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_min_width(48.0);
+            ui.label(label);
+        });
+        // 數值框、關鍵影格按鈕與間距之外的寬度給滑桿。
+        ui.spacing_mut().slider_width = (ui.available_width() - 62.0 - 26.0 - 2.0 * 6.0).max(40.0);
+        // 滑桿只涵蓋常用範圍；超出的值照樣顯示，可在數值框輸入。
+        let mut slider = Slider::new(&mut v, slider_range(label, &range)).show_value(false).clamping(SliderClamping::Never);
+        if style.is_some() {
+            slider = slider.step_by(0.01);
+        }
+        changed |= ui.add(slider).changed();
+        let mut drag = DragValue::new(&mut v).range(range).speed(speed).max_decimals(3);
+        if let Some(style) = style {
+            drag = style(drag);
+        }
+        changed |= ui.add_sized(vec2(62.0, 26.0), drag).changed();
         let icon = if on_key.is_some() { Icon::DiamondFilled } else { Icon::Diamond };
-        let color = if value.is_animated() { theme::WARNING } else { theme::MUTED };
+        let color = if value.is_animated() { theme::ACCENT } else { theme::MUTED };
         if small_icon(ui, icon, color, "在播放點新增／移除關鍵影格") {
             match on_key {
                 Some(_) => value.remove_key(local),
                 None => value.set_key(local, value.at(local), Easing::EaseInOut),
             }
         }
-        ui.allocate_ui_with_layout(vec2(52.0, 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.set_min_width(52.0);
-            ui.label(label);
-        });
-        let mut v = value.at(local);
-        let mut drag = DragValue::new(&mut v).range(range).speed(speed).max_decimals(3);
-        if let Some(style) = style {
-            drag = style(drag);
-        }
-        if ui.add_sized(vec2(74.0, 28.0), drag).changed() {
-            value.edit(local, v);
-        }
-        if value.is_animated() {
+    });
+    if changed {
+        value.edit(local, v);
+    }
+    if value.is_animated() {
+        ui.horizontal(|ui| {
+            ui.add_space(54.0);
             if let Some(i) = value.key_index(local) {
                 let easing = &mut value.keys[i].easing;
-                egui::ComboBox::from_id_salt((label, "easing"))
-                    .width(60.0)
-                    .selected_text(easing.label())
-                    .show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt((label, "easing")).width(90.0).selected_text(easing.label()).show_ui(
+                    ui,
+                    |ui| {
                         for e in Easing::ALL {
                             ui.selectable_value(easing, e, e.label());
                         }
-                    });
+                    },
+                );
             }
-            if small_icon(ui, Icon::Close, theme::MUTED, "清除所有關鍵影格") {
+            if ui.small_button("清除關鍵影格").clicked() {
                 value.value = value.at(local);
                 value.keys.clear();
             }
-        }
-    });
+        });
+    }
+}
+
+/// 屬性滑桿的顯示範圍。
+fn slider_range(label: &str, range: &std::ops::RangeInclusive<f64>) -> std::ops::RangeInclusive<f64> {
+    match label {
+        "水平" | "垂直" => -1.0..=1.0,
+        "縮放" => 0.0..=3.0,
+        "高度比" => 0.25..=3.0,
+        "旋轉" => -180.0..=180.0,
+        "音量" => 0.0..=2.0,
+        _ => range.clone(),
+    }
 }
 
 fn color_row(ui: &mut egui::Ui, label: &str, color: &mut [u8; 4]) {
@@ -205,17 +273,10 @@ fn effect_section(ui: &mut egui::Ui, clip: &mut Clip, local: f64, browse: &mut b
         }
         let (lo, hi, default) = e.kind.range();
         ui.push_id(e.kind.key(), |ui| {
-            ui.horizontal(|ui| {
-                let mut v = e.amount.at(local);
-                ui.spacing_mut().slider_width = (ui.available_width() - 60.0).max(80.0);
-                if ui.add(Slider::new(&mut v, lo..=hi).show_value(false)).changed() {
-                    e.amount.edit(local, v);
-                }
-                if ui.small_button("重設").clicked() {
-                    e.amount.edit(local, default);
-                }
-            });
             animated_row(ui, "強度", &mut e.amount, local, lo..=hi, (hi - lo) / 200.0);
+            if ui.small_button("重設").clicked() {
+                e.amount.edit(local, default);
+            }
         });
     }
     if let Some(i) = remove {
@@ -356,13 +417,10 @@ fn transition_section(
     action
 }
 
-/// 可收合的屬性分組卡片。
+/// 可收合的屬性分組，以分隔線區隔。
 fn section(ui: &mut egui::Ui, title: &str, open: bool, add: impl FnOnce(&mut egui::Ui)) {
-    theme::card(ui, |ui| {
-        egui::CollapsingHeader::new(egui::RichText::new(title).strong())
-            .default_open(open)
-            .show_unindented(ui, add);
-    });
+    egui::CollapsingHeader::new(egui::RichText::new(title).strong()).default_open(open).show_unindented(ui, add);
+    ui.separator();
 }
 
 enum Action {
@@ -611,6 +669,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let busy_separate = app.jobs.is_running(super::JOB_SEPARATE);
     let busy_subtitle = app.jobs.is_running(super::JOB_SUBTITLE);
     let mut gpu = app.panels.use_gpu;
+    let mut preferred = app.panels.inspector_tab;
 
     let Some((track_index, _)) = app.project.find(id) else { return };
     let mut new_duration = None;
@@ -652,79 +711,85 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
     });
 
-    if let Content::Text(t) = &mut clip.content {
-        let is_subtitle = &mut clip.is_subtitle;
-        section(ui, "文字", true, |ui| {
-            text_section(ui, t);
-            ui.checkbox(is_subtitle, "視為字幕（匯出 SRT）");
-        });
-    }
-    if let Content::Solid { color } = &mut clip.content {
-        theme::card(ui, |ui| color_row(ui, "色塊顏色", color));
-    }
-
-    if clip.content.is_visual() {
-        if clip.transition.is_some() {
-            section(ui, "轉場（進入本片段）", true, |ui| {
-                transition_action = transition_section(ui, &mut clip.transition, joined, progress);
-            });
-        }
-        if let Some(next) = next {
-            if ui.add(icons::labeled(Icon::Transition, "編輯與下一段的轉場")).clicked() {
-                edit_next = Some(next);
-            }
-        }
-        section(ui, "位置與變形", true, |ui| {
-            let t = &mut clip.transform;
-            animated_row(ui, "水平", &mut t.x, local, -3.0..=3.0, 0.002);
-            animated_row(ui, "垂直", &mut t.y, local, -3.0..=3.0, 0.002);
-            animated_row(ui, "縮放", &mut t.scale, local, 0.0..=10.0, 0.005);
-            animated_row(ui, "高度比", &mut t.stretch, local, 0.05..=20.0, 0.005);
-            animated_row(ui, "旋轉", &mut t.rotation, local, -3600.0..=3600.0, 0.5);
-            animated_row(ui, "透明度", &mut t.opacity, local, 0.0..=1.0, 0.005);
-            if ui.button("重設").clicked() {
-                *t = Default::default();
-            }
-        });
-        section(ui, "動畫（入場／出場／循環）", true, |ui| animation_section(ui, &mut clip.animations));
-        let has_effects = !clip.effects.is_empty();
-        section(ui, "特效", has_effects, |ui| effect_section(ui, clip, local, &mut browse));
-    }
-
-    if clip.content.has_audio() {
-        section(ui, "聲音", true, |ui| sound_section(ui, clip, local));
-    }
-
+    let visual = clip.content.is_visual();
     let is_video = matches!(clip.content, Content::Video { .. });
     let is_image = matches!(clip.content, Content::Image { .. });
     let has_audio = clip.content.has_audio() || partner.is_some();
-    if is_video || is_image || has_audio {
-        section(ui, "AI 工具", true, |ui| {
-            ui.checkbox(&mut gpu, "使用顯示卡加速");
+    let mut available = Vec::new();
+    if visual {
+        available.push(InspectorTab::Picture);
+    }
+    if has_audio {
+        available.push(InspectorTab::Sound);
+    }
+    if visual {
+        available.extend([InspectorTab::Animation, InspectorTab::Effects]);
+    }
+    let tab = tab_bar(ui, &mut preferred, &available);
+
+    match tab {
+        Some(InspectorTab::Picture) => {
+            if let Content::Text(t) = &mut clip.content {
+                let is_subtitle = &mut clip.is_subtitle;
+                section(ui, "文字", true, |ui| {
+                    text_section(ui, t);
+                    ui.checkbox(is_subtitle, "視為字幕（匯出 SRT）");
+                });
+            }
+            if let Content::Solid { color } = &mut clip.content {
+                color_row(ui, "色塊顏色", color);
+            }
+            section(ui, "位置與變形", true, |ui| {
+                let t = &mut clip.transform;
+                animated_row(ui, "水平", &mut t.x, local, -3.0..=3.0, 0.002);
+                animated_row(ui, "垂直", &mut t.y, local, -3.0..=3.0, 0.002);
+                animated_row(ui, "縮放", &mut t.scale, local, 0.0..=10.0, 0.005);
+                animated_row(ui, "高度比", &mut t.stretch, local, 0.05..=20.0, 0.005);
+                animated_row(ui, "旋轉", &mut t.rotation, local, -3600.0..=3600.0, 0.5);
+                animated_row(ui, "透明度", &mut t.opacity, local, 0.0..=1.0, 0.005);
+                if ui.button("重設").clicked() {
+                    *t = Default::default();
+                }
+            });
             if is_video || is_image {
-                ui.horizontal(|ui| {
-                    ui.label("背景移除");
-                    if ui.add_enabled(!busy_matte, icons::labeled(Icon::Person, "人像")).clicked() {
-                        action = Some(Action::RemoveBackground(MatteModel::Person));
-                    }
-                    if ui.add_enabled(!busy_matte, icons::labeled(Icon::Cube, "一般物體")).clicked() {
-                        action = Some(Action::RemoveBackground(MatteModel::General));
+                section(ui, "AI 背景移除", true, |ui| {
+                    ui.checkbox(&mut gpu, "使用顯示卡加速");
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!busy_matte, icons::labeled(Icon::Person, "人像")).clicked() {
+                            action = Some(Action::RemoveBackground(MatteModel::Person));
+                        }
+                        if ui.add_enabled(!busy_matte, icons::labeled(Icon::Cube, "一般物體")).clicked() {
+                            action = Some(Action::RemoveBackground(MatteModel::General));
+                        }
+                    });
+                    if let Some(m) = &mut clip.matte {
+                        ui.checkbox(&mut m.enabled, "套用去背遮罩");
                     }
                 });
-                if let Some(m) = &mut clip.matte {
-                    ui.checkbox(&mut m.enabled, "套用去背遮罩");
+            }
+        }
+        Some(InspectorTab::Animation) => {
+            if clip.transition.is_some() {
+                section(ui, "轉場（進入本片段）", true, |ui| {
+                    transition_action = transition_section(ui, &mut clip.transition, joined, progress);
+                });
+            } else if ui.add(icons::labeled(Icon::Transition, "瀏覽轉場")).clicked() {
+                transition_action = Some(TransitionAction::Browse);
+            }
+            if let Some(next) = next {
+                if ui.add(icons::labeled(Icon::Transition, "編輯與下一段的轉場")).clicked() {
+                    edit_next = Some(next);
                 }
             }
-            if has_audio {
-                if ui.add_enabled(!busy_separate, icons::labeled(Icon::Waveform, "分離人聲／伴奏")).clicked() {
-                    action = Some(Action::SeparateVocals);
-                }
-                if ui.add_enabled(!busy_subtitle, icons::labeled(Icon::Captions, "自動產生字幕")).clicked() {
-                    action = Some(Action::AutoSubtitle);
-                }
-                ui.weak("字幕語言與模型在左側「字幕」分頁設定");
+            section(ui, "動畫（入場／出場／循環）", true, |ui| animation_section(ui, &mut clip.animations));
+        }
+        Some(InspectorTab::Effects) => effect_section(ui, clip, local, &mut browse),
+        Some(InspectorTab::Sound) => {
+            if clip.content.has_audio() {
+                section(ui, "聲音", true, |ui| sound_section(ui, clip, local));
             }
-        });
+        }
+        None => {}
     }
 
     app.panels.use_gpu = gpu;
@@ -735,12 +800,27 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 c.duration = duration.min(c.max_duration());
             }
             let local = (playhead - c.start).clamp(0.0, c.duration);
-            section(ui, "聲音（連動的音訊）", true, |ui| {
-                sound_section(ui, c, local);
-                ui.weak("按住 Ctrl 點選單一片段可分開調整。");
-            });
+            if tab == Some(InspectorTab::Sound) {
+                section(ui, "聲音（連動的音訊）", true, |ui| {
+                    sound_section(ui, c, local);
+                    ui.weak("按住 Ctrl 點選單一片段可分開調整。");
+                });
+            }
         }
     }
+    if tab == Some(InspectorTab::Sound) {
+        section(ui, "AI 聲音工具", true, |ui| {
+            ui.checkbox(&mut gpu, "使用顯示卡加速");
+            if ui.add_enabled(!busy_separate, icons::labeled(Icon::Waveform, "分離人聲／伴奏")).clicked() {
+                action = Some(Action::SeparateVocals);
+            }
+            if ui.add_enabled(!busy_subtitle, icons::labeled(Icon::Captions, "自動產生字幕")).clicked() {
+                action = Some(Action::AutoSubtitle);
+            }
+            ui.weak("字幕語言與模型在左側「字幕」分頁設定");
+        });
+    }
+    app.panels.inspector_tab = preferred;
     let sound_id = partner.unwrap_or(id);
     if browse {
         app.panels.tab = Tab::Effects;

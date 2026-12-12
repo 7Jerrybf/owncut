@@ -132,7 +132,11 @@ fn every_panel_renders_for_every_clip_kind() {
     app.panels.export_open = true;
     for tab in [Tab::Media, Tab::Effects, Tab::Transitions, Tab::Text, Tab::Download, Tab::Subtitle, Tab::Speech] {
         app.panels.tab = tab;
-        for &id in &ids {
+        for (inspector_tab, &id) in ids.iter().flat_map(|id| {
+            use super::inspector::InspectorTab::*;
+            [Picture, Sound, Animation, Effects].into_iter().map(move |t| (t, id))
+        }) {
+            app.panels.inspector_tab = inspector_tab;
             match id {
                 Some(id) => app.selected.set(id),
                 None => app.selected.clear(),

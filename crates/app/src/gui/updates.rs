@@ -129,7 +129,7 @@ pub fn ffmpeg_window(app: &mut App, ctx: &egui::Context) {
             ));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                install = ui.add(theme::primary(icons::labeled(Icon::Download, "下載並安裝"))).clicked();
+                install = ui.add(theme::primary(Icon::Download, "下載並安裝")).clicked();
                 later = ui.button("稍後").clicked();
             });
         });

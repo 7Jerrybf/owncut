@@ -6,8 +6,11 @@ use super::timeline::format_time;
 use super::App;
 use eframe::egui::{self, Align, Color32, Layout, Rect, Sense, Stroke, pos2, vec2};
 
-const BAR_H: f32 = 86.0;
-pub const PLAY_SIZE: f32 = 48.0;
+const BAR_H: f32 = 80.0;
+pub const PLAY_SIZE: f32 = 40.0;
+/// 播放鍵以外的控制按鈕寬度與間距。
+const STEP_W: f32 = 32.0;
+const STEP_GAP: f32 = 4.0;
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     egui::Panel::bottom("transport")
@@ -18,28 +21,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     egui::CentralPanel::default().frame(theme::panel(theme::BG, 14)).show(ui, |ui| canvas(app, ui));
 }
 
-/// 目前時間、可點擊拖曳的進度列、總長度。
+/// 可點擊拖曳的進度列。
 fn scrubber(app: &mut App, ui: &mut egui::Ui) {
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
     let duration = app.project.duration();
-    let font = egui::FontId::monospace(15.0);
-    let current = ui.painter().text(
-        row.left_center() + vec2(2.0, 0.0),
-        egui::Align2::LEFT_CENTER,
-        format_time(app.playhead),
-        font.clone(),
-        Color32::WHITE,
-    );
-    let total = ui.painter().text(
-        row.right_center() - vec2(2.0, 0.0),
-        egui::Align2::RIGHT_CENTER,
-        format_time(duration),
-        font,
-        theme::MUTED,
-    );
-    let rect = Rect::from_min_max(pos2(current.right() + 6.0, row.top()), pos2(total.left() - 6.0, row.bottom()));
     let response = ui.interact(rect, ui.scope_id().with("scrubber"), Sense::click_and_drag());
-    let track = Rect::from_center_size(rect.center(), vec2((rect.width() - 16.0).max(1.0), 5.0));
+    let track = Rect::from_center_size(rect.center(), vec2((rect.width() - 16.0).max(1.0), 4.0));
     if duration > 0.0 {
         if let Some(p) = response.interact_pointer_pos() {
             if response.clicked() || response.dragged() {
@@ -53,21 +40,21 @@ fn scrubber(app: &mut App, ui: &mut egui::Ui) {
     let painter = ui.painter();
     painter.rect_filled(track, 3.0, theme::BORDER);
     painter.rect_filled(Rect::from_min_max(track.min, pos2(x, track.bottom())), 3.0, theme::ACCENT);
-    let radius = if response.hovered() || response.dragged() { 8.0 } else { 6.0 };
-    painter.circle_filled(pos2(x, track.center().y), radius, Color32::WHITE);
+    let radius = if response.hovered() || response.dragged() { 7.0 } else { 5.0 };
+    painter.circle_filled(pos2(x, track.center().y), radius, theme::TEXT);
 }
 
 /// 圓形播放鍵。
 fn play_button(ui: &mut egui::Ui, playing: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(PLAY_SIZE, PLAY_SIZE), Sense::click());
-    let fill = if response.hovered() { theme::ACCENT.gamma_multiply(1.2) } else { theme::ACCENT };
+    let fill = if response.hovered() { Color32::WHITE } else { theme::TEXT };
     ui.painter().circle(rect.center(), PLAY_SIZE / 2.0, fill, Stroke::NONE);
     let icon = if playing { Icon::Pause } else { Icon::Play };
     // 三角形的視覺中心略偏左，往右補一點。
     let offset = if playing { 0.0 } else { 1.5 };
-    icons::image(icon, 22.0)
-        .tint(Color32::WHITE)
-        .paint_at(ui, Rect::from_center_size(rect.center() + vec2(offset, 0.0), vec2(22.0, 22.0)));
+    icons::image(icon, 18.0)
+        .tint(theme::BG)
+        .paint_at(ui, Rect::from_center_size(rect.center() + vec2(offset, 0.0), vec2(18.0, 18.0)));
     response.on_hover_text("播放／暫停（空白鍵）")
 }
 
@@ -76,7 +63,7 @@ fn controls(app: &mut App, ui: &mut egui::Ui) {
     scrubber(app, ui);
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), PLAY_SIZE), Sense::hover());
     // 中間：播放控制。寬度固定，確保置中。
-    let center_w = PLAY_SIZE + 34.0 * 4.0 + 6.0 * 4.0;
+    let center_w = PLAY_SIZE + STEP_W * 4.0 + STEP_GAP * 4.0;
     let center = Rect::from_center_size(row.center(), vec2(center_w, row.height()));
     let left = Rect::from_min_max(row.min, pos2(center.left() - 4.0, row.bottom()));
     let right = Rect::from_min_max(pos2(center.right() + 4.0, row.top()), row.max);
@@ -86,22 +73,24 @@ fn controls(app: &mut App, ui: &mut egui::Ui) {
         c
     };
 
-    let mut ui_left = child(ui, "tools", left, Layout::left_to_right(Align::Center));
-    if ui_left.add(icons::button(Icon::Camera)).on_hover_text("把目前畫面存成圖片").clicked() {
-        app.snapshot_dialog(ui_left.ctx());
+    // 左側：目前時間／總長度。
+    let mut ui_left = child(ui, "time", left, Layout::left_to_right(Align::Center));
+    let mut time = egui::text::LayoutJob::default();
+    let font = egui::FontId::monospace(12.5);
+    time.append(&format_time(app.playhead), 2.0, egui::TextFormat::simple(font.clone(), theme::ACCENT));
+    let total = format!("/{}", format_time(app.project.duration()));
+    // 空間不夠時只顯示目前時間，總長度改放提示裡。
+    if ui_left.available_width() >= 140.0 {
+        time.append(&total, 0.0, egui::TextFormat::simple(font, theme::MUTED));
     }
-    let tip = "移動模式：開啟後可在預覽畫面拖曳、滾輪縮放選取的片段";
-    if ui_left.add(icons::button(Icon::Move).selected(app.move_mode)).on_hover_text(tip).clicked() {
-        app.move_mode = !app.move_mode;
-        app.move_drag = None;
-    }
+    ui_left.add(egui::Label::new(time).truncate()).on_hover_text(format!("總長度 {}", &total[1..]));
 
     let frame = 1.0 / app.project.fps;
     let mut ui_center = child(ui, "buttons", center, Layout::left_to_right(Align::Center));
-    ui_center.spacing_mut().item_spacing.x = 6.0;
-    // 讓按鈕寬度等於最小寬度 34，總寬才會等於 `center_w`。
-    ui_center.spacing_mut().button_padding = vec2(7.0, 7.0);
-    let flat = |icon| icons::button(icon).frame_when_inactive(false);
+    ui_center.spacing_mut().item_spacing.x = STEP_GAP;
+    // 讓按鈕寬度等於最小寬度，總寬才會等於 `center_w`。
+    ui_center.spacing_mut().button_padding = vec2(6.0, 6.0);
+    let flat = |icon| icons::button(icon).frame_when_inactive(false).min_size(vec2(STEP_W, STEP_W));
     if ui_center.add(flat(Icon::SkipStart)).on_hover_text("回到開頭（Home）").clicked() {
         app.seek(0.0);
     }
@@ -119,6 +108,9 @@ fn controls(app: &mut App, ui: &mut egui::Ui) {
     }
 
     let mut ui_right = child(ui, "quality", right, Layout::right_to_left(Align::Center));
+    ui_right.spacing_mut().item_spacing.x = STEP_GAP;
+    // 最小視窗寬度下右側空間有限，按鈕收窄一點。
+    ui_right.spacing_mut().button_padding = vec2(6.0, 6.0);
     egui::ComboBox::from_id_salt("preview_quality")
         .width(44.0)
         .selected_text(format!("{}p", app.preview_quality))
@@ -129,6 +121,15 @@ fn controls(app: &mut App, ui: &mut egui::Ui) {
         })
         .response
         .on_hover_text("預覽畫質（不影響匯出）");
+    let tip = "移動模式：開啟後可在預覽畫面拖曳、滾輪縮放選取的片段";
+    let small = |icon| icons::button(icon).min_size(vec2(STEP_W, STEP_W));
+    if ui_right.add(small(Icon::Move).selected(app.move_mode)).on_hover_text(tip).clicked() {
+        app.move_mode = !app.move_mode;
+        app.move_drag = None;
+    }
+    if ui_right.add(small(Icon::Camera)).on_hover_text("把目前畫面存成圖片").clicked() {
+        app.snapshot_dialog(ui_right.ctx());
+    }
 }
 
 fn canvas(app: &mut App, ui: &mut egui::Ui) {
@@ -157,7 +158,7 @@ fn canvas(app: &mut App, ui: &mut egui::Ui) {
         );
         icons::show(&mut c, Icon::Film, 44.0, theme::MUTED);
         c.label(egui::RichText::new("拖放影片、圖片或音樂到這裡").color(theme::MUTED));
-        if c.add(theme::primary(icons::labeled(Icon::Plus, "匯入素材"))).clicked() {
+        if c.add(theme::primary(Icon::Plus, "匯入素材")).clicked() {
             app.import_dialog();
         }
         return;
